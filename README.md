@@ -198,6 +198,7 @@ telegram-reaction-bots/
 ├── requirements.txt  # aiogram и python-dotenv
 ├── .env.example      # шаблон без настоящих значений
 ├── .gitignore        # .env, .venv и служебные файлы не коммитятся
+├── AGENTS.md         # заметки для разработчиков и ИИ-агентов
 ├── LICENSE           # MIT
 └── README.md
 ```
