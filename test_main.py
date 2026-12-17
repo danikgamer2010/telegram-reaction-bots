@@ -400,6 +400,27 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             await send(worker_dp, worker_bot, 5, "/pause")
             self.assertFalse(controller.paused)
             self.assertEqual(worker_session.methods, [])
+
+            await send(manager_dp, manager_bot, 6, "/start")
+            manager_start = manager_session.methods[-1].text
+            self.assertIn("Управляющий бот", manager_start)
+            self.assertIn("Предназначение:", manager_start)
+            self.assertIn("/help", manager_start)
+            self.assertIn("/pause", manager_start)
+            self.assertIn("/resume", manager_start)
+
+            await send(manager_dp, manager_bot, 7, "/help")
+            self.assertEqual(manager_session.methods[-1].text, manager_start)
+
+            await send(worker_dp, worker_bot, 8, "/start")
+            worker_start = worker_session.methods[-1].text
+            self.assertIn("Предназначение:", worker_start)
+            self.assertIn("положительную реакцию", worker_start)
+            self.assertIn("/help", worker_start)
+            self.assertIn("/status", worker_start)
+
+            await send(worker_dp, worker_bot, 9, "/help")
+            self.assertEqual(worker_session.methods[-1].text, worker_start)
         finally:
             await manager_bot.session.close()
             await worker_bot.session.close()

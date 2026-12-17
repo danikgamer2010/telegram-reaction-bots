@@ -347,6 +347,31 @@ def status_text(runtime: BotRuntime) -> str:
     ])
 
 
+def help_text(runtime: BotRuntime) -> str:
+    if runtime.is_manager:
+        return "\n".join([
+            f"Управляющий бот #{runtime.index} из {runtime.total}.",
+            "Предназначение: ставит положительные реакции на новые посты в разрешённых каналах и управляет всеми ботами процесса.",
+            "Команды:",
+            "/start - предназначение бота и эта справка",
+            "/help - эта справка",
+            "/status - сводка по всем ботам, паузе и ожидающим реакциям",
+            "/pause - приостановить реакции всех ботов",
+            "/resume - возобновить реакции всех ботов",
+            "Команды работают только для OWNER_ID.",
+        ])
+    return "\n".join([
+        f"Бот #{runtime.index} из {runtime.total}.",
+        "Предназначение: ставит случайную положительную реакцию из разрешённых в канале на каждый новый пост с задержкой 5-300 секунд; на альбом ставит одну реакцию.",
+        "Команды:",
+        "/start - предназначение бота и эта справка",
+        "/help - эта справка",
+        "/status - состояние и настройки этого бота",
+        "Управление всеми ботами: /pause и /resume через управляющего бота.",
+        "Команды работают только для OWNER_ID.",
+    ])
+
+
 def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
     config = runtime.config
     dp = Dispatcher()
@@ -379,19 +404,8 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
             else:
                 log.info("%s: вышел из чужого чата %s", runtime.label, chat_id)
 
-    async def cmd_start(message: Message) -> None:
-        if runtime.is_manager:
-            text = (
-                f"Управляющий бот #{runtime.index} из {runtime.total} на связи.\n"
-                "Команды: /status - все боты, /pause - пауза, /resume - возобновить реакции."
-            )
-        else:
-            text = (
-                f"Бот #{runtime.index} из {runtime.total} на связи.\n"
-                "Ставлю случайную положительную реакцию на каждый новый пост в разрешённых каналах.\n"
-                "Команда /status покажет настройки. Управление всеми ботами - через управляющего бота."
-            )
-        await message.answer(text)
+    async def cmd_help(message: Message) -> None:
+        await message.answer(help_text(runtime))
 
     async def cmd_status(message: Message) -> None:
         if runtime.is_manager:
@@ -405,7 +419,8 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
 
     dp.channel_post.register(on_channel_post)
     dp.my_chat_member.register(on_my_chat_member)
-    dp.message.register(cmd_start, Command("start"))
+    dp.message.register(cmd_help, Command("start"))
+    dp.message.register(cmd_help, Command("help"))
     dp.message.register(cmd_status, Command("status"))
 
     if runtime.is_manager:
