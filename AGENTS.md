@@ -14,6 +14,7 @@
 - Тесты: `python -m unittest -v` (на Windows: `.\.venv\Scripts\python.exe -m unittest -v`).
 - Компиляция: `python -m py_compile main.py test_main.py`.
 - Запуск: `python main.py`; приложение само читает `.env` рядом с `main.py`.
+- Быстрый запуск: `start.bat` на Windows или `./start.sh` на Linux; скрипты при необходимости создают `.venv`, ставят `requirements.txt` и запускают `main.py`. В `start.bat` Python из `.venv` вызывается по явному пути `.venv\Scripts\python.exe`, чтобы не зависеть от `NODEFAULTCURRENTDIRECTORYINEXEPATH`.
 
 ## Правила безопасности (не нарушать)
 
