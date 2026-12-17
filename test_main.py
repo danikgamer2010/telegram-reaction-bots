@@ -3,17 +3,21 @@ import logging
 import random
 import sys
 import unittest
+from collections import Counter
 from datetime import datetime, timezone
-
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import GetChat
 from aiogram.types import (
     Chat,
     ChatMemberLeft,
     ChatMemberMember,
     ChatMemberUpdated,
     Message,
+    ReactionTypeEmoji,
     Update,
     User,
 )
@@ -39,17 +43,30 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.tokens, (fake_token(1), fake_token(2)))
         self.assertEqual(config.owner_id, 42)
         self.assertEqual(config.allowed_chat_ids, frozenset({-1001234567890, -1009876543210}))
-        self.assertEqual(config.reactions, app.DEFAULT_REACTIONS)
+        self.assertEqual(config.reaction_weights, ())
 
-    def test_custom_reactions_are_normalized(self):
-        env = base_env() | {"REACTION_EMOJIS": "❤️, ✍️, 👍, 👍"}
-        config = app.load_config(env)
-        self.assertEqual(config.reactions, ("❤", "✍", "👍"))
+    def test_loads_and_normalizes_reaction_weights(self):
+        config = app.load_config(base_env() | {"REACTION_WEIGHTS": "❤️:90, 🔥:5"})
+        self.assertEqual(config.reaction_weights, (("❤", 90), ("🔥", 5)))
 
-    def test_invalid_emoji_rejected(self):
-        env = base_env() | {"REACTION_EMOJIS": "👍,🦖"}
-        with self.assertRaises(app.ConfigError):
-            app.load_config(env)
+    def test_invalid_weights_rejected(self):
+        bad_weights = ["👎:90", "❤:0", "❤:-5", "❤:abc", "❤", "❤:60,🔥:50", "❤:10,❤:20", "🦖:10", ",", "❤:50:10"]
+        for raw in bad_weights:
+            with self.subTest(raw=raw):
+                with self.assertRaises(app.ConfigError):
+                    app.load_config(base_env() | {"REACTION_WEIGHTS": raw})
+
+    def test_positive_reactions_are_official_and_safe(self):
+        self.assertEqual(len(app.POSITIVE_REACTIONS), len(set(app.POSITIVE_REACTIONS)))
+        for emoji in app.POSITIVE_REACTIONS:
+            self.assertIn(emoji, app.DEFAULT_REACTIONS)
+        for emoji in ("👎", "🤬", "😢", "💩", "🤮", "🖕", "😡", "💔"):
+            self.assertNotIn(emoji, app.POSITIVE_SET)
+
+    def test_any_number_of_bots_supported(self):
+        tokens = ",".join(fake_token(number) for number in range(1, 16))
+        config = app.load_config(base_env() | {"BOT_TOKENS": tokens})
+        self.assertEqual(len(config.tokens), 15)
 
     def test_bad_token_error_does_not_leak_value(self):
         env = base_env() | {"BOT_TOKENS": "definitely-not-a-token"}
@@ -81,6 +98,43 @@ class AlbumDedupTests(unittest.TestCase):
         self.assertTrue(dedup.is_first(1, "album", now=111))
 
 
+class ReactionChoiceTests(unittest.TestCase):
+    def test_empty_candidates(self):
+        self.assertIsNone(app.pick_reaction((), (("❤", 90),), random.Random(0)))
+
+    def test_ninety_percent_heart_and_only_allowed_candidates(self):
+        rng = random.Random(2026)
+        draws = [app.pick_reaction(app.POSITIVE_REACTIONS, (("❤", 90),), rng) for _ in range(20000)]
+        share = draws.count("❤") / len(draws)
+        self.assertGreater(share, 0.88)
+        self.assertLess(share, 0.92)
+        self.assertTrue(set(draws) <= set(app.POSITIVE_REACTIONS))
+
+    def test_full_weight_excludes_other_reactions(self):
+        for seed in range(50):
+            self.assertEqual(app.pick_reaction(("❤", "👍"), (("❤", 100),), random.Random(seed)), "❤")
+
+    def test_weighted_emoji_not_in_channel_falls_back_to_available(self):
+        rng = random.Random(3)
+        draws = {app.pick_reaction(("👍", "🔥"), (("❤", 100),), rng) for _ in range(200)}
+        self.assertEqual(draws, {"👍", "🔥"})
+
+    def test_multiple_weights_and_rest_share(self):
+        rng = random.Random(4)
+        weights = (("❤", 90), ("🔥", 5))
+        draws = [app.pick_reaction(app.POSITIVE_REACTIONS, weights, rng) for _ in range(20000)]
+        counts = Counter(draws)
+        total = len(draws)
+        self.assertGreater(counts["❤"] / total, 0.88)
+        self.assertLess(counts["❤"] / total, 0.92)
+        self.assertGreater(counts["🔥"] / total, 0.04)
+        self.assertLess(counts["🔥"] / total, 0.06)
+        rest = (total - counts["❤"] - counts["🔥"]) / total
+        self.assertGreater(rest, 0.04)
+        self.assertLess(rest, 0.06)
+        self.assertNotIn("👎", counts)
+
+
 class RedactionTests(unittest.TestCase):
     def test_formatter_hides_token_in_message_and_traceback(self):
         token = fake_token(1)
@@ -102,6 +156,7 @@ def make_message(
     chat_type: str = "private",
     user_id: int | None = None,
     media_group_id: str | None = None,
+    text: str | None = None,
 ) -> Message:
     user = User(id=user_id, is_bot=False, first_name="User") if user_id is not None else None
     return Message(
@@ -110,16 +165,44 @@ def make_message(
         chat=Chat(id=chat_id, type=chat_type),
         from_user=user,
         media_group_id=media_group_id,
+        text=text,
     )
 
 
 class FakeBot:
-    def __init__(self):
+    def __init__(self, available_reactions: dict[int, list[ReactionTypeEmoji] | None] | None = None):
         self.calls: list[dict] = []
+        self.get_chat_calls: list[int] = []
+        self.available_reactions = available_reactions or {}
 
     async def set_message_reaction(self, **kwargs):
         self.calls.append(kwargs)
         return True
+
+    async def get_chat(self, chat_id):
+        self.get_chat_calls.append(chat_id)
+        return SimpleNamespace(available_reactions=self.available_reactions.get(chat_id))
+
+
+class FakeSession:
+    def __init__(self):
+        self.methods: list = []
+
+    async def __call__(self, bot, method, timeout=None):
+        self.methods.append(method)
+        return True
+
+    async def close(self):
+        pass
+
+
+def runtime_config(chat_ids: set[int], weights=()) -> app.Config:
+    return app.Config(
+        tokens=(fake_token(1),),
+        owner_id=42,
+        allowed_chat_ids=frozenset(chat_ids),
+        reaction_weights=weights,
+    )
 
 
 class AsyncTests(unittest.IsolatedAsyncioTestCase):
@@ -131,12 +214,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_channel_posts_album_and_allowed_chat(self):
         allowed_chat = -1001234567890
-        config = app.Config(
-            tokens=(fake_token(1),),
-            owner_id=42,
-            allowed_chat_ids=frozenset({allowed_chat}),
-            reactions=("👍", "🔥"),
-        )
+        config = runtime_config({allowed_chat}, weights=(("❤", 100),))
         fake_bot = FakeBot()
         runtime = app.BotRuntime(fake_bot, "test-bot", config, index=1, total=1, delays=(0, 0), rng=random.Random(7))
         dp = app.build_dispatcher(runtime)
@@ -160,17 +238,93 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([call["message_id"] for call in fake_bot.calls], [10, 13, 14])
         self.assertTrue(all(call["chat_id"] == allowed_chat for call in fake_bot.calls))
-        self.assertTrue(all(call["reaction"][0].emoji in config.reactions for call in fake_bot.calls))
+        self.assertTrue(all(call["reaction"][0].emoji == "❤" for call in fake_bot.calls))
+        self.assertEqual(fake_bot.get_chat_calls, [allowed_chat])
+
+    async def test_uses_only_allowed_positive_reactions_per_channel(self):
+        chat_a = -1001111111111
+        chat_b = -1002222222222
+        config = runtime_config({chat_a, chat_b}, weights=(("❤", 100),))
+        fake_bot = FakeBot({
+            chat_a: [ReactionTypeEmoji(emoji="👍"), ReactionTypeEmoji(emoji="❤"), ReactionTypeEmoji(emoji="👎")],
+            chat_b: [ReactionTypeEmoji(emoji="🔥"), ReactionTypeEmoji(emoji="😢")],
+        })
+        runtime = app.BotRuntime(fake_bot, "test-bot", config, index=1, total=1, delays=(0, 0), rng=random.Random(1))
+        dp = app.build_dispatcher(runtime)
+        bot = Bot(token=fake_token(1))
+        try:
+            await dp.feed_update(bot, Update(update_id=1, channel_post=make_message(chat_a, 20, "channel")))
+            await dp.feed_update(bot, Update(update_id=2, channel_post=make_message(chat_b, 21, "channel")))
+            pending = list(runtime.pending)
+            if pending:
+                await asyncio.gather(*pending)
+        finally:
+            await bot.session.close()
+
+        chosen = {call["chat_id"]: call["reaction"][0].emoji for call in fake_bot.calls}
+        self.assertEqual(chosen, {chat_a: "❤", chat_b: "🔥"})
+        self.assertEqual(set(fake_bot.get_chat_calls), {chat_a, chat_b})
+        self.assertEqual(len(fake_bot.get_chat_calls), 2)
+
+    async def test_channel_without_positive_reactions_is_skipped(self):
+        chat_id = -1003333333333
+        config = runtime_config({chat_id})
+        fake_bot = FakeBot({chat_id: [ReactionTypeEmoji(emoji="👎"), ReactionTypeEmoji(emoji="🤬")]})
+        runtime = app.BotRuntime(fake_bot, "test-bot", config, index=1, total=1, delays=(0, 0))
+        dp = app.build_dispatcher(runtime)
+        bot = Bot(token=fake_token(1))
+        try:
+            await dp.feed_update(bot, Update(update_id=1, channel_post=make_message(chat_id, 30, "channel")))
+        finally:
+            await bot.session.close()
+        self.assertEqual(fake_bot.calls, [])
+        self.assertEqual(runtime.pending, set())
+
+    async def test_get_chat_error_skips_reaction(self):
+        chat_id = -1004444444444
+        config = runtime_config({chat_id}, weights=(("❤", 100),))
+
+        class FailingBot(FakeBot):
+            async def get_chat(self, chat_id):
+                self.get_chat_calls.append(chat_id)
+                raise TelegramBadRequest(method=GetChat(chat_id=chat_id), message="boom")
+
+        fake_bot = FailingBot()
+        runtime = app.BotRuntime(fake_bot, "test-bot", config, index=1, total=1, delays=(0, 0))
+        dp = app.build_dispatcher(runtime)
+        bot = Bot(token=fake_token(1))
+        try:
+            await dp.feed_update(bot, Update(update_id=1, channel_post=make_message(chat_id, 31, "channel")))
+        finally:
+            await bot.session.close()
+        self.assertEqual(fake_bot.calls, [])
+        self.assertEqual(runtime.pending, set())
+        self.assertEqual(fake_bot.get_chat_calls, [chat_id])
+
+    async def test_pause_blocks_new_reactions_and_resume_enables(self):
+        chat_id = -1001234567890
+        config = runtime_config({chat_id}, weights=(("❤", 100),))
+        fake_bot = FakeBot()
+        runtime = app.BotRuntime(fake_bot, "test-bot", config, index=1, total=1, delays=(0, 0))
+        dp = app.build_dispatcher(runtime)
+        bot = Bot(token=fake_token(1))
+        runtime.controller.paused = True
+        try:
+            await dp.feed_update(bot, Update(update_id=1, channel_post=make_message(chat_id, 40, "channel")))
+            self.assertEqual(runtime.pending, set())
+            runtime.controller.paused = False
+            await dp.feed_update(bot, Update(update_id=2, channel_post=make_message(chat_id, 41, "channel")))
+            pending = list(runtime.pending)
+            if pending:
+                await asyncio.gather(*pending)
+        finally:
+            await bot.session.close()
+        self.assertEqual([call["message_id"] for call in fake_bot.calls], [41])
 
     async def test_bot_leaves_only_disallowed_chats(self):
         allowed_chat = -1001234567890
         disallowed_chat = -1007777777777
-        config = app.Config(
-            tokens=(fake_token(1),),
-            owner_id=42,
-            allowed_chat_ids=frozenset({allowed_chat}),
-            reactions=("👍",),
-        )
+        config = runtime_config({allowed_chat})
         runtime = app.BotRuntime(FakeBot(), "test-bot", config, index=1, total=1, delays=(0, 0))
         dp = app.build_dispatcher(runtime)
         bot = Bot(token=fake_token(1))
@@ -195,6 +349,60 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
                 await bot.session.close()
 
         leave_chat.assert_awaited_once_with(disallowed_chat)
+
+    async def test_manager_commands_control_all_bots(self):
+        chat_id = -1001234567890
+        config = app.Config(
+            tokens=(fake_token(1), fake_token(2)),
+            owner_id=42,
+            allowed_chat_ids=frozenset({chat_id}),
+            reaction_weights=(),
+        )
+        controller = app.Controller(config)
+        manager_runtime = app.BotRuntime(FakeBot(), "manager", config, 1, 2, delays=(0, 0), controller=controller)
+        worker_runtime = app.BotRuntime(FakeBot(), "worker", config, 2, 2, delays=(0, 0), controller=controller)
+        manager_runtime.state = "работает"
+        worker_runtime.state = "работает"
+        controller.register(manager_runtime)
+        controller.register(worker_runtime)
+
+        manager_dp = app.build_dispatcher(manager_runtime)
+        worker_dp = app.build_dispatcher(worker_runtime)
+        manager_session = FakeSession()
+        manager_bot = Bot(token=fake_token(1), session=manager_session)
+        worker_session = FakeSession()
+        worker_bot = Bot(token=fake_token(2), session=worker_session)
+
+        async def send(dp, bot, update_id: int, text: str, user_id: int = 42) -> None:
+            message = make_message(42, 100 + update_id, user_id=user_id, text=text)
+            await dp.feed_update(bot, Update(update_id=update_id, message=message))
+
+        try:
+            await send(manager_dp, manager_bot, 1, "/pause")
+            self.assertTrue(controller.paused)
+            self.assertIn("приостановлены", manager_session.methods[-1].text)
+
+            await send(manager_dp, manager_bot, 2, "/resume")
+            self.assertFalse(controller.paused)
+            self.assertIn("возобновлены", manager_session.methods[-1].text)
+
+            await send(manager_dp, manager_bot, 3, "/status")
+            status = manager_session.methods[-1].text
+            self.assertIn("Ботов: 2 из 2", status)
+            self.assertIn("manager", status)
+            self.assertIn("worker", status)
+
+            sent_before = len(manager_session.methods)
+            await send(manager_dp, manager_bot, 4, "/pause", user_id=7)
+            self.assertFalse(controller.paused)
+            self.assertEqual(len(manager_session.methods), sent_before)
+
+            await send(worker_dp, worker_bot, 5, "/pause")
+            self.assertFalse(controller.paused)
+            self.assertEqual(worker_session.methods, [])
+        finally:
+            await manager_bot.session.close()
+            await worker_bot.session.close()
 
 
 if __name__ == "__main__":

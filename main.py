@@ -3,7 +3,6 @@ import logging
 import os
 import random
 import re
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +23,7 @@ from dotenv import load_dotenv
 MIN_DELAY = 5.0
 MAX_DELAY = 300.0
 ALBUM_TTL = 3600.0
+REACTIONS_CACHE_TTL = 3600.0
 ALLOWED_UPDATES = ["channel_post", "my_chat_member", "message"]
 
 # Официальный список ReactionTypeEmoji из Telegram Bot API.
@@ -36,7 +36,14 @@ DEFAULT_REACTIONS = (
     "🆒", "💘", "🙉", "🦄", "😘", "💊", "🙊", "😎", "👾", "🤷‍♂", "🤷", "🤷‍♀",
     "😡",
 )
-REACTION_SET = frozenset(DEFAULT_REACTIONS)
+# Белый список положительных реакций: боты никогда не ставят негативные и спорные.
+POSITIVE_REACTIONS = (
+    "❤", "❤‍🔥", "👍", "👌", "🔥", "🥰", "👏", "😁", "🎉", "🤩",
+    "🙏", "😍", "💯", "🤣", "🏆", "🍾", "😇", "🤝", "🤗", "🫡",
+    "💘", "😘", "😎", "🦄", "🐳", "🍓", "💋", "🎄", "🎅", "⚡",
+    "🤓", "🆒",
+)
+POSITIVE_SET = frozenset(POSITIVE_REACTIONS)
 
 TOKEN_RE = re.compile(r"\d{5,}:[A-Za-z0-9_-]{20,}")
 TOKEN_FORMAT_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{20,}$")
@@ -57,7 +64,7 @@ class Config:
     tokens: tuple[str, ...]
     owner_id: int
     allowed_chat_ids: frozenset[int]
-    reactions: tuple[str, ...]
+    reaction_weights: tuple[tuple[str, int], ...]
 
 
 def _parse_int_list(raw: str, name: str) -> frozenset[int]:
@@ -73,6 +80,39 @@ def _parse_int_list(raw: str, name: str) -> frozenset[int]:
     if not result:
         raise ConfigError(f"{name}: укажите хотя бы один ID")
     return frozenset(result)
+
+
+def parse_reaction_weights(raw: str) -> tuple[tuple[str, int], ...]:
+    raw = raw.strip()
+    if not raw:
+        return ()
+    weights: dict[str, int] = {}
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        emoji_raw, sep, weight_raw = part.rpartition(":")
+        if not sep:
+            raise ConfigError("REACTION_WEIGHTS: ожидается формат эмодзи:вес, например ❤️:90")
+        emoji = normalize_emoji(emoji_raw)
+        if emoji not in POSITIVE_SET:
+            raise ConfigError(
+                f"REACTION_WEIGHTS: {emoji_raw.strip()!r} не входит в список положительных стандартных реакций"
+            )
+        try:
+            weight = int(weight_raw.strip())
+        except ValueError:
+            raise ConfigError(f"REACTION_WEIGHTS: вес для {emoji!r} должен быть целым числом") from None
+        if weight <= 0:
+            raise ConfigError(f"REACTION_WEIGHTS: вес для {emoji!r} должен быть больше нуля")
+        if emoji in weights:
+            raise ConfigError(f"REACTION_WEIGHTS: реакция {emoji!r} указана дважды")
+        weights[emoji] = weight
+    if not weights:
+        raise ConfigError("REACTION_WEIGHTS: список пуст")
+    if sum(weights.values()) > 100:
+        raise ConfigError("REACTION_WEIGHTS: сумма весов не должна превышать 100")
+    return tuple(weights.items())
 
 
 def load_config(env=None) -> Config:
@@ -94,31 +134,13 @@ def load_config(env=None) -> Config:
         raise ConfigError("OWNER_ID: укажите целое число") from None
 
     allowed_chat_ids = _parse_int_list(env.get("ALLOWED_CHAT_IDS", ""), "ALLOWED_CHAT_IDS")
-
-    raw_reactions = env.get("REACTION_EMOJIS", "").strip()
-    if raw_reactions:
-        reactions = []
-        for part in raw_reactions.split(","):
-            emoji = normalize_emoji(part)
-            if not emoji:
-                continue
-            if emoji not in REACTION_SET:
-                raise ConfigError(
-                    f"REACTION_EMOJIS: {part.strip()!r} не входит в список стандартных реакций Telegram"
-                )
-            if emoji not in reactions:
-                reactions.append(emoji)
-        if not reactions:
-            raise ConfigError("REACTION_EMOJIS: список пуст")
-        reactions_tuple = tuple(reactions)
-    else:
-        reactions_tuple = DEFAULT_REACTIONS
+    reaction_weights = parse_reaction_weights(env.get("REACTION_WEIGHTS", ""))
 
     return Config(
         tokens=tokens,
         owner_id=owner_id,
         allowed_chat_ids=allowed_chat_ids,
-        reactions=reactions_tuple,
+        reaction_weights=reaction_weights,
     )
 
 
@@ -142,6 +164,61 @@ class AlbumDedup:
         return True
 
 
+class ChannelReactions:
+    """Кеширует положительные реакции, разрешённые в конкретном канале."""
+
+    def __init__(self, ttl: float = REACTIONS_CACHE_TTL):
+        self.ttl = ttl
+        self._cache: dict[int, tuple[tuple[str, ...], float]] = {}
+        self._lock = asyncio.Lock()
+
+    async def allowed(self, bot: Bot, chat_id: int) -> tuple[str, ...] | None:
+        cached = self._cache.get(chat_id)
+        if cached and time.monotonic() - cached[1] < self.ttl:
+            return cached[0]
+        async with self._lock:
+            cached = self._cache.get(chat_id)
+            if cached and time.monotonic() - cached[1] < self.ttl:
+                return cached[0]
+            try:
+                chat = await bot.get_chat(chat_id)
+            except TelegramAPIError as e:
+                log.warning("Не удалось получить разрешённые реакции чата %s: %s", chat_id, e)
+                return None
+            available = getattr(chat, "available_reactions", None)
+            if available is None:
+                allowed = POSITIVE_REACTIONS
+            else:
+                allowed_set = set()
+                for reaction in available:
+                    if isinstance(reaction, ReactionTypeEmoji):
+                        emoji = normalize_emoji(reaction.emoji)
+                        if emoji in POSITIVE_SET:
+                            allowed_set.add(emoji)
+                allowed = tuple(emoji for emoji in POSITIVE_REACTIONS if emoji in allowed_set)
+            self._cache[chat_id] = (allowed, time.monotonic())
+            return allowed
+
+
+def pick_reaction(candidates, weights, rng) -> str | None:
+    """Выбирает реакцию: веса из REACTION_WEIGHTS, остаток делится между остальными."""
+    if not candidates:
+        return None
+    weight_map = dict(weights)
+    weighted = [(emoji, weight_map[emoji]) for emoji in candidates if weight_map.get(emoji, 0) > 0]
+    if not weighted:
+        return rng.choice(candidates)
+    others = [emoji for emoji in candidates if emoji not in weight_map]
+    choice_emoji = [emoji for emoji, _ in weighted]
+    choice_weights = [float(weight) for _, weight in weighted]
+    remaining = 100.0 - sum(choice_weights)
+    if others and remaining > 0:
+        shared = remaining / len(others)
+        choice_emoji += others
+        choice_weights += [shared] * len(others)
+    return rng.choices(choice_emoji, weights=choice_weights, k=1)[0]
+
+
 class OwnerOnly(Filter):
     def __init__(self, owner_id: int):
         self.owner_id = owner_id
@@ -150,8 +227,11 @@ class OwnerOnly(Filter):
         return message.from_user is not None and message.from_user.id == self.owner_id
 
 
-async def react_later(bot: Bot, chat_id: int, message_id: int, emoji: str, delay: float, label: str) -> None:
+async def react_later(bot: Bot, chat_id: int, message_id: int, emoji: str, delay: float, label: str, controller=None) -> None:
     await asyncio.sleep(delay)
+    if controller is not None and controller.paused:
+        log.info("%s: реакции на паузе, пропускаю %s для %s/%s", label, emoji, chat_id, message_id)
+        return
     attempts = 3
     for attempt in range(1, attempts + 1):
         try:
@@ -189,8 +269,9 @@ async def react_later(bot: Bot, chat_id: int, message_id: int, emoji: str, delay
 
 
 class BotRuntime:
-    def __init__(self, bot, label: str, config: Config, index: int, total: int,
-                 delays: tuple[float, float] = (MIN_DELAY, MAX_DELAY), rng: random.Random | None = None):
+    def __init__(self, bot, label: str, config: Config, index: int, total: int, *,
+                 delays: tuple[float, float] = (MIN_DELAY, MAX_DELAY), rng: random.Random | None = None,
+                 controller=None):
         self.bot = bot
         self.label = label
         self.config = config
@@ -198,26 +279,69 @@ class BotRuntime:
         self.total = total
         self.delays = delays
         self.rng = rng if rng is not None else random.Random()
+        self.controller = controller if controller is not None else Controller(config)
+        self.is_manager = index == 1
+        self.state = "запуск"
         self.pending: set[asyncio.Task] = set()
         self.albums = AlbumDedup()
+        self.channels = ChannelReactions()
 
-    def schedule_reaction(self, chat_id: int, message_id: int) -> asyncio.Task:
+    async def choose_emoji(self, chat_id: int) -> str | None:
+        allowed = await self.channels.allowed(self.bot, chat_id)
+        if allowed is None:
+            log.warning("%s: не удалось узнать разрешённые реакции чата %s, реакция пропущена", self.label, chat_id)
+            return None
+        if not allowed:
+            log.warning("%s: в чате %s нет разрешённых положительных реакций", self.label, chat_id)
+            return None
+        return pick_reaction(allowed, self.config.reaction_weights, self.rng)
+
+    def schedule_reaction(self, chat_id: int, message_id: int, emoji: str) -> asyncio.Task:
         delay = self.rng.uniform(*self.delays)
-        emoji = self.rng.choice(self.config.reactions)
-        task = asyncio.create_task(react_later(self.bot, chat_id, message_id, emoji, delay, self.label))
+        task = asyncio.create_task(react_later(self.bot, chat_id, message_id, emoji, delay, self.label, self.controller))
         self.pending.add(task)
         task.add_done_callback(self.pending.discard)
         log.debug("%s: реакция %s на %s/%s запланирована через %.1f с", self.label, emoji, chat_id, message_id, delay)
         return task
 
 
+class Controller:
+    """Общее состояние всех ботов: пауза и сводный статус."""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.paused = False
+        self.runtimes: dict[int, BotRuntime] = {}
+
+    def register(self, runtime: BotRuntime) -> None:
+        self.runtimes[runtime.index] = runtime
+
+    def status_text(self) -> str:
+        lines = [
+            f"Реакции: {'на паузе' if self.paused else 'включены'}",
+            f"Ботов: {len(self.runtimes)} из {len(self.config.tokens)}",
+        ]
+        for index in sorted(self.runtimes):
+            runtime = self.runtimes[index]
+            role = " (управляющий)" if runtime.is_manager else ""
+            lines.append(f"#{index} {runtime.label}{role}: {runtime.state}, ожидают: {len(runtime.pending)}")
+        lines.append("Разрешённые чаты: " + ", ".join(str(chat_id) for chat_id in sorted(self.config.allowed_chat_ids)))
+        return "\n".join(lines)
+
+
 def status_text(runtime: BotRuntime) -> str:
     config = runtime.config
     chats = ", ".join(str(chat_id) for chat_id in sorted(config.allowed_chat_ids))
+    if config.reaction_weights:
+        weights = ", ".join(f"{emoji} {weight}%" for emoji, weight in config.reaction_weights)
+    else:
+        weights = "равномерно"
     return "\n".join([
-        f"{runtime.label}: в работе (бот {runtime.index} из {runtime.total})",
+        f"{runtime.label}: {runtime.state} (бот {runtime.index} из {runtime.total})",
+        f"Реакции: {'на паузе' if runtime.controller.paused else 'включены'}",
         f"Разрешённые чаты: {chats}",
-        f"Реакций в списке: {len(config.reactions)}",
+        f"Положительных реакций в списке: {len(POSITIVE_REACTIONS)}",
+        f"Приоритеты: {weights}",
         f"Задержка: {runtime.delays[0]:g}-{runtime.delays[1]:g} с",
         f"Ожидают реакции: {len(runtime.pending)}",
     ])
@@ -231,9 +355,14 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
     async def on_channel_post(message: Message) -> None:
         if message.chat.id not in config.allowed_chat_ids:
             return
+        if runtime.controller.paused:
+            return
         if message.media_group_id and not runtime.albums.is_first(message.chat.id, message.media_group_id):
             return
-        runtime.schedule_reaction(message.chat.id, message.message_id)
+        emoji = await runtime.choose_emoji(message.chat.id)
+        if emoji is None:
+            return
+        runtime.schedule_reaction(message.chat.id, message.message_id, emoji)
 
     async def on_my_chat_member(event: ChatMemberUpdated, bot: Bot) -> None:
         chat_id = event.chat.id
@@ -251,14 +380,24 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
                 log.info("%s: вышел из чужого чата %s", runtime.label, chat_id)
 
     async def cmd_start(message: Message) -> None:
-        await message.answer(
-            f"Бот #{runtime.index} из {runtime.total} на связи.\n"
-            "Ставлю случайную реакцию на каждый новый пост в разрешённых каналах.\n"
-            "Команда /status покажет настройки."
-        )
+        if runtime.is_manager:
+            text = (
+                f"Управляющий бот #{runtime.index} из {runtime.total} на связи.\n"
+                "Команды: /status - все боты, /pause - пауза, /resume - возобновить реакции."
+            )
+        else:
+            text = (
+                f"Бот #{runtime.index} из {runtime.total} на связи.\n"
+                "Ставлю случайную положительную реакцию на каждый новый пост в разрешённых каналах.\n"
+                "Команда /status покажет настройки. Управление всеми ботами - через управляющего бота."
+            )
+        await message.answer(text)
 
     async def cmd_status(message: Message) -> None:
-        await message.answer(status_text(runtime))
+        if runtime.is_manager:
+            await message.answer(runtime.controller.status_text())
+        else:
+            await message.answer(status_text(runtime))
 
     async def on_error(event: ErrorEvent) -> bool:
         log.error("%s: ошибка обработки обновления: %s", runtime.label, event.exception, exc_info=event.exception)
@@ -268,17 +407,30 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
     dp.my_chat_member.register(on_my_chat_member)
     dp.message.register(cmd_start, Command("start"))
     dp.message.register(cmd_status, Command("status"))
+
+    if runtime.is_manager:
+        async def cmd_pause(message: Message) -> None:
+            runtime.controller.paused = True
+            await message.answer("Реакции приостановлены для всех ботов. Возобновить: /resume")
+
+        async def cmd_resume(message: Message) -> None:
+            runtime.controller.paused = False
+            await message.answer("Реакции возобновлены для всех ботов.")
+
+        dp.message.register(cmd_pause, Command("pause"))
+        dp.message.register(cmd_resume, Command("resume"))
+
     dp.errors.register(on_error)
     return dp
 
 
-async def run_one_bot(index: int, token: str, config: Config, total: int) -> None:
-    bot = Bot(token=token)
-    runtime = BotRuntime(bot, f"bot#{index} (id {token.split(':', 1)[0]})", config, index, total)
+async def run_one_bot(runtime: BotRuntime) -> None:
+    bot = runtime.bot
     dp = build_dispatcher(runtime)
     try:
         me = await bot.get_me()
-        runtime.label = f"bot#{index} @{me.username} (id {me.id})"
+        runtime.label = f"bot#{runtime.index} @{me.username} (id {me.id})"
+        runtime.state = "работает"
         await bot.delete_webhook(drop_pending_updates=True)
         log.info("%s: запущен", runtime.label)
         await dp.start_polling(
@@ -288,6 +440,7 @@ async def run_one_bot(index: int, token: str, config: Config, total: int) -> Non
             close_bot_session=False,
         )
     finally:
+        runtime.state = "остановлен"
         pending = list(runtime.pending)
         for task in pending:
             task.cancel()
@@ -296,32 +449,38 @@ async def run_one_bot(index: int, token: str, config: Config, total: int) -> Non
         await bot.session.close()
 
 
-async def supervise_bot(index: int, token: str, config: Config, total: int) -> None:
+async def supervise_bot(index: int, token: str, config: Config, total: int, controller: Controller) -> None:
     label = f"bot#{index} (id {token.split(':', 1)[0]})"
     delay = 2.0
     while True:
+        runtime = BotRuntime(Bot(token=token), label, config, index, total, controller=controller)
+        controller.register(runtime)
         started = time.monotonic()
         try:
-            await run_one_bot(index, token, config, total)
+            await run_one_bot(runtime)
         except asyncio.CancelledError:
             raise
         except TelegramUnauthorizedError:
-            log.error("%s: Telegram отклонил токен, бот остановлен", label)
+            runtime.state = "остановлен: токен отклонён"
+            log.error("%s: Telegram отклонил токен, бот остановлен", runtime.label)
             return
         except Exception as e:
+            runtime.state = "перезапуск"
             if time.monotonic() - started > 60:
                 delay = 2.0
-            log.warning("%s: сбой polling: %s; перезапуск через %.0f с", label, e, delay)
+            log.warning("%s: сбой polling: %s; перезапуск через %.0f с", runtime.label, e, delay)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60)
         else:
-            log.info("%s: polling остановлен", label)
+            runtime.state = "остановлен"
+            log.info("%s: polling остановлен", runtime.label)
             return
 
 
 async def run_all(config: Config) -> None:
     total = len(config.tokens)
-    await asyncio.gather(*(supervise_bot(i, token, config, total) for i, token in enumerate(config.tokens, 1)))
+    controller = Controller(config)
+    await asyncio.gather(*(supervise_bot(i, token, config, total, controller) for i, token in enumerate(config.tokens, 1)))
 
 
 class RedactingFormatter(logging.Formatter):
@@ -350,8 +509,9 @@ def main() -> None:
     except ConfigError as e:
         raise SystemExit(f"Ошибка конфигурации: {e}")
     log.info(
-        "Запуск ботов: %d; разрешённых чатов: %d; реакций: %d; задержка %.0f-%.0f с",
-        len(config.tokens), len(config.allowed_chat_ids), len(config.reactions), MIN_DELAY, MAX_DELAY,
+        "Запуск ботов: %d; разрешённых чатов: %d; положительных реакций: %d; весов: %d; задержка %.0f-%.0f с",
+        len(config.tokens), len(config.allowed_chat_ids), len(POSITIVE_REACTIONS),
+        len(config.reaction_weights), MIN_DELAY, MAX_DELAY,
     )
     try:
         asyncio.run(run_all(config))
