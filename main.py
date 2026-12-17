@@ -24,6 +24,8 @@ MIN_DELAY = 5.0
 MAX_DELAY = 300.0
 ALBUM_TTL = 3600.0
 REACTIONS_CACHE_TTL = 3600.0
+MASS_REACTION_DELAY = 10.0
+MAX_MASS_REACTIONS = 5000
 ALLOWED_UPDATES = ["channel_post", "my_chat_member", "message"]
 
 # Официальный список ReactionTypeEmoji из Telegram Bot API.
@@ -320,6 +322,7 @@ class BotRuntime:
         self.rng = rng if rng is not None else random.Random()
         self.controller = controller if controller is not None else Controller(config)
         self.is_manager = index == 1
+        self.title = bot_title(index)
         self.state = "запуск"
         self.pending: set[asyncio.Task] = set()
         self.albums = AlbumDedup()
@@ -334,7 +337,7 @@ class BotRuntime:
         if not allowed:
             log.warning("%s: в чате %s нет разрешённых положительных реакций", self.label, chat_id)
             return None
-        return pick_reaction(allowed, self.config.reaction_weights, self.rng)
+        return pick_reaction(allowed, self.controller.weights, self.rng)
 
     def schedule_reaction(self, chat_id: int, message_id: int, emoji: str) -> asyncio.Task:
         delay = self.rng.uniform(*self.delays)
@@ -346,26 +349,52 @@ class BotRuntime:
         return task
 
 
+def bot_title(index: int) -> str:
+    if index == 1:
+        return "Управляющий бот"
+    return f"Рабочий бот #{index - 1}"
+
+
 class Controller:
-    """Общее состояние всех ботов: пауза и сводный статус."""
+    """Общее состояние всех ботов: пауза, приоритеты, массовые реакции и сводный статус."""
 
     def __init__(self, config: Config):
         self.config = config
         self.paused = False
         self.runtimes: dict[int, BotRuntime] = {}
+        self.weights = config.reaction_weights
+        self.mass_task: asyncio.Task | None = None
 
     def register(self, runtime: BotRuntime) -> None:
         self.runtimes[runtime.index] = runtime
 
+    def mass_running(self) -> bool:
+        return self.mass_task is not None and not self.mass_task.done()
+
+    def start_mass(self, task: asyncio.Task) -> None:
+        self.mass_task = task
+
+        def clear(done_task: asyncio.Task) -> None:
+            if self.mass_task is done_task:
+                self.mass_task = None
+            if not done_task.cancelled():
+                error = done_task.exception()
+                if error is not None:
+                    log.error("Массовая реакция завершилась с ошибкой: %s", error, exc_info=error)
+
+        task.add_done_callback(clear)
+
     def status_text(self) -> str:
-        lines = [
-            f"Реакции: {'на паузе' if self.paused else 'включены'}",
-            f"Ботов: {len(self.runtimes)}",
-        ]
-        for index in sorted(self.runtimes):
-            runtime = self.runtimes[index]
-            role = " (управляющий)" if runtime.is_manager else ""
-            lines.append(f"#{index} {runtime.label}{role}: {runtime.state}, ожидают: {len(runtime.pending)}")
+        manager = self.runtimes.get(1)
+        workers = [runtime for index, runtime in sorted(self.runtimes.items()) if not runtime.is_manager]
+        lines = [f"Реакции: {'на паузе' if self.paused else 'включены'}"]
+        if manager is not None:
+            lines.append(f"{manager.label}: {manager.state}, ожидают: {len(manager.pending)}")
+        lines.append(f"Рабочих ботов: {len(workers)}")
+        for worker in workers:
+            lines.append(f"{worker.label}: {worker.state}, ожидают: {len(worker.pending)}")
+        if self.mass_running():
+            lines.append("Массовая реакция: выполняется (/stopreactall - остановить)")
         lines.append("Разрешённые чаты: " + ", ".join(str(chat_id) for chat_id in sorted(self.config.allowed_chat_ids)))
         return "\n".join(lines)
 
@@ -383,8 +412,9 @@ def format_uptime(seconds: float) -> str:
 def status_text(runtime: BotRuntime) -> str:
     config = runtime.config
     chats = ", ".join(str(chat_id) for chat_id in sorted(config.allowed_chat_ids))
-    if config.reaction_weights:
-        weights = ", ".join(f"{emoji} {weight}%" for emoji, weight in config.reaction_weights)
+    weights_list = runtime.controller.weights
+    if weights_list:
+        weights = ", ".join(f"{emoji} {weight}%" for emoji, weight in weights_list)
     else:
         weights = "равномерно"
     return "\n".join([
@@ -414,27 +444,47 @@ def stats_text(runtime: BotRuntime) -> str:
 
 
 def controller_stats_text(controller: Controller) -> str:
-    lines = [
-        f"Статистика всех ботов (реакции: {'на паузе' if controller.paused else 'включены'}):",
-        f"Ботов: {len(controller.runtimes)}",
-    ]
+    manager = controller.runtimes.get(1)
+    workers = [runtime for index, runtime in sorted(controller.runtimes.items()) if not runtime.is_manager]
+    lines = [f"Статистика (реакции: {'на паузе' if controller.paused else 'включены'}):"]
     total = {"posts": 0, "scheduled": 0, "sent": 0, "failed": 0, "skipped": 0}
     pending_total = 0
-    for index in sorted(controller.runtimes):
-        runtime = controller.runtimes[index]
+
+    def add_runtime(prefix: str, runtime: BotRuntime) -> None:
+        nonlocal pending_total
         totals = runtime.stats.totals()
         for key in total:
             total[key] += totals[key]
         pending_total += len(runtime.pending)
-        role = " (управляющий)" if runtime.is_manager else ""
         lines.append(
-            f"#{index} {runtime.label}{role}: постов {totals['posts']}, реакций {totals['sent']}, "
+            f"{prefix}: постов {totals['posts']}, реакций {totals['sent']}, "
             f"ошибок {totals['failed']}, пропущено {totals['skipped']}, в очереди {len(runtime.pending)}"
         )
+
+    if manager is not None:
+        add_runtime(manager.label, manager)
+    lines.append(f"Рабочих ботов: {len(workers)}")
+    for worker in workers:
+        add_runtime(worker.label, worker)
     lines.append(
         f"Итого: постов {total['posts']}, реакций {total['sent']}, ошибок {total['failed']}, "
         f"пропущено {total['skipped']}, в очереди {pending_total}"
     )
+    return "\n".join(lines)
+
+
+def weights_text(controller: Controller) -> str:
+    lines = ["Приоритеты реакций:"]
+    if controller.weights:
+        for emoji, weight in controller.weights:
+            lines.append(f"{emoji} - {weight}%")
+        remaining = 100 - sum(weight for _, weight in controller.weights)
+        if remaining > 0:
+            lines.append(f"Остальные разрешённые положительные реакции - {remaining}% суммарно")
+    else:
+        lines.append("не заданы, все разрешённые положительные реакции равновероятны")
+    lines.append("Изменить: /weights ❤️:90,🔥:5")
+    lines.append("Сбросить к значениям из .env: /weights reset")
     return "\n".join(lines)
 
 
@@ -449,12 +499,15 @@ def help_text(runtime: BotRuntime) -> str:
             "/status - сводка по всем ботам, паузе и ожидающим реакциям",
             "/stats - статистика по всем ботам",
             "/channels - каналы, в которых работают боты, и статистика по ним",
+            "/weights - показать приоритеты реакций; /weights ❤️:90,🔥:5 - установить; /weights reset - сбросить к .env",
+            "/reactall <chat_id> <from_id> <to_id> [эмодзи] - реакции на диапазон постов с задержкой 10 с и отчётом по каждому посту",
+            "/stopreactall - остановить массовую реакцию",
             "/pause - приостановить реакции всех ботов",
             "/resume - возобновить реакции всех ботов",
             "Команды работают только для OWNER_ID.",
         ])
     return "\n".join([
-        f"Рабочий бот #{runtime.index}.",
+        f"Рабочий бот #{runtime.index - 1}.",
         "Описание: ставит случайную положительную реакцию из разрешённых в канале на каждый новый пост с задержкой 5-300 секунд; на альбом ставит одну реакцию.",
         "Команды:",
         "/start - описание бота и эта справка",
@@ -462,9 +515,107 @@ def help_text(runtime: BotRuntime) -> str:
         "/status - состояние и настройки этого бота",
         "/stats - статистика этого бота",
         "/channels - каналы, в которых работает этот бот, и статистика по ним",
-        "Управление всеми ботами: /pause и /resume через управляющего бота.",
+        "Приоритеты, массовые реакции и пауза: через управляющего бота (/weights, /reactall, /pause, /resume).",
         "Команды работают только для OWNER_ID.",
     ])
+
+
+async def send_owner_report(bot, owner_id: int, text: str) -> None:
+    safe_text = TOKEN_RE.sub("<token>", text)
+    try:
+        await bot.send_message(chat_id=owner_id, text=safe_text)
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(e.retry_after + 1.0)
+        try:
+            await bot.send_message(chat_id=owner_id, text=safe_text)
+        except TelegramAPIError as err:
+            log.warning("Не удалось отправить отчёт владельцу: %s", err)
+    except TelegramAPIError as e:
+        log.warning("Не удалось отправить отчёт владельцу: %s", e)
+
+
+async def run_mass_reactions(runtime: BotRuntime, chat_id: int, from_id: int, to_id: int,
+                             emoji_override: str | None, title: str, allowed: tuple[str, ...],
+                             report_bot=None) -> None:
+    owner_id = runtime.config.owner_id
+    bot = runtime.bot
+    report_bot = report_bot or bot
+    stats = runtime.stats.for_chat(chat_id)
+    total = to_id - from_id + 1
+    sent = 0
+    failed = 0
+    aborted = False
+    try:
+        for pos, message_id in enumerate(range(from_id, to_id + 1), 1):
+            while runtime.controller.paused:
+                await asyncio.sleep(1.0)
+            if emoji_override:
+                emoji = emoji_override
+            else:
+                emoji = pick_reaction(allowed, runtime.controller.weights, runtime.rng) or allowed[0]
+            error = None
+            abort_reason = None
+            for attempt in range(1, 4):
+                try:
+                    await bot.set_message_reaction(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        reaction=[ReactionTypeEmoji(emoji=emoji)],
+                    )
+                except TelegramRetryAfter as e:
+                    if attempt == 3:
+                        error = f"Telegram просит подождать {e.retry_after} с"
+                        break
+                    await asyncio.sleep(e.retry_after + 1.0)
+                except TelegramForbiddenError as e:
+                    error = str(e)
+                    abort_reason = f"нет доступа к каналу: {e}"
+                    break
+                except TelegramUnauthorizedError as e:
+                    error = str(e)
+                    abort_reason = f"токен отклонён: {e}"
+                    break
+                except TelegramNetworkError as e:
+                    if attempt == 3:
+                        error = str(e)
+                        break
+                    await asyncio.sleep(2 * attempt)
+                except TelegramBadRequest as e:
+                    error = str(e)
+                    break
+                except TelegramAPIError as e:
+                    error = str(e)
+                    break
+                else:
+                    break
+            if error is None:
+                stats.sent += 1
+                sent += 1
+                report = f"[{pos}/{total}] ✅ Пост {message_id} в {title} ({chat_id}): реакция {emoji}"
+            else:
+                stats.failed += 1
+                failed += 1
+                clean_error = TOKEN_RE.sub("<token>", error)[:300]
+                report = f"[{pos}/{total}] ❌ Пост {message_id} в {title} ({chat_id}): {clean_error}"
+            log.info("Массовая реакция: %s", report)
+            await send_owner_report(report_bot, owner_id, report)
+            if abort_reason is not None:
+                await send_owner_report(report_bot, owner_id, f"Массовая реакция остановлена: {abort_reason}")
+                aborted = True
+                break
+            if pos < total:
+                await asyncio.sleep(MASS_REACTION_DELAY)
+        if not aborted:
+            await send_owner_report(
+                report_bot, owner_id,
+                f"Массовая реакция завершена: посты {from_id}-{to_id}, успешно {sent}, ошибок {failed}",
+            )
+    except asyncio.CancelledError:
+        log.info("Массовая реакция остановлена пользователем")
+        raise
+    except Exception as e:
+        log.exception("Массовая реакция прервана неожиданной ошибкой")
+        await send_owner_report(report_bot, owner_id, f"Массовая реакция прервана ошибкой: {e}")
 
 
 def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
@@ -523,6 +674,13 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
         lines = [f"Каналы бота {runtime.label}:"]
         for chat_id in sorted(config.allowed_chat_ids):
             info = await runtime.channels.channel_info(runtime.bot, chat_id)
+            if info is None and runtime.is_manager:
+                for index, candidate in sorted(runtime.controller.runtimes.items()):
+                    if candidate is runtime:
+                        continue
+                    info = await candidate.channels.channel_info(candidate.bot, chat_id)
+                    if info is not None:
+                        break
             stats = runtime.stats.for_chat(chat_id)
             if info is None:
                 lines.append(
@@ -550,6 +708,100 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
     dp.message.register(cmd_channels, Command("channels"))
 
     if runtime.is_manager:
+        async def cmd_weights(message: Message) -> None:
+            parts = (message.text or "").split(maxsplit=1)
+            raw = parts[1].strip() if len(parts) > 1 else ""
+            if not raw:
+                await message.answer(weights_text(runtime.controller))
+                return
+            if raw.lower() == "reset":
+                runtime.controller.weights = runtime.config.reaction_weights
+                await message.answer("Приоритеты сброшены к значениям из .env.\n" + weights_text(runtime.controller))
+                return
+            try:
+                new_weights = parse_reaction_weights(raw)
+            except ConfigError as e:
+                await message.answer(f"Ошибка: {e}")
+                return
+            runtime.controller.weights = new_weights
+            await message.answer("Приоритеты обновлены.\n" + weights_text(runtime.controller))
+
+        async def cmd_reactall(message: Message) -> None:
+            controller = runtime.controller
+            if controller.mass_running():
+                await message.answer("Массовая реакция уже выполняется. Остановить: /stopreactall")
+                return
+            args = (message.text or "").split()[1:]
+            if len(args) not in (3, 4):
+                await message.answer(
+                    "Использование: /reactall <chat_id> <from_message_id> <to_message_id> [эмодзи]\n"
+                    "Пример: /reactall -1001234567890 100 250 ❤️"
+                )
+                return
+            try:
+                chat_id = int(args[0])
+                from_id = int(args[1])
+                to_id = int(args[2])
+            except ValueError:
+                await message.answer("chat_id, from_message_id и to_message_id должны быть целыми числами.")
+                return
+            if chat_id not in config.allowed_chat_ids:
+                await message.answer("Этот канал не входит в ALLOWED_CHAT_IDS.")
+                return
+            if from_id < 1 or to_id < from_id:
+                await message.answer("Нужно 1 <= from_message_id <= to_message_id.")
+                return
+            if to_id - from_id + 1 > MAX_MASS_REACTIONS:
+                await message.answer(f"Слишком большой диапазон: максимум {MAX_MASS_REACTIONS} сообщений за раз.")
+                return
+            emoji_override = normalize_emoji(args[3]) if len(args) == 4 else None
+            if emoji_override is not None and emoji_override not in POSITIVE_SET:
+                await message.answer("Можно указать только стандартную положительную реакцию.")
+                return
+            selected_runtime = None
+            allowed: tuple[str, ...] = ()
+            title = ""
+            candidates = [runtime] + [rt for idx, rt in sorted(controller.runtimes.items()) if rt is not runtime]
+            for candidate in candidates:
+                info = await candidate.channels.channel_info(candidate.bot, chat_id)
+                if info is not None:
+                    selected_runtime = candidate
+                    allowed, title = info
+                    break
+            if selected_runtime is None:
+                await message.answer(
+                    "Не удалось получить данные канала ни одним ботом. "
+                    "Проверьте, что хотя бы один бот добавлен администратором в канал."
+                )
+                return
+            if not allowed:
+                await message.answer(f"В канале {title} ({chat_id}) нет разрешённых положительных реакций.")
+                return
+            if emoji_override is not None and emoji_override not in allowed:
+                await message.answer(
+                    f"Реакция {emoji_override} не разрешена в канале {title} ({chat_id}). "
+                    f"Доступные положительные: {' '.join(allowed)}"
+                )
+                return
+            task = asyncio.create_task(run_mass_reactions(
+                selected_runtime, chat_id, from_id, to_id, emoji_override, title, allowed,
+                report_bot=runtime.bot,
+            ))
+            controller.start_mass(task)
+            await message.answer(
+                f"Запускаю массовые реакции: {title} ({chat_id}), посты {from_id}-{to_id}, "
+                f"эмодзи: {emoji_override or 'случайно по приоритетам'}, задержка {MASS_REACTION_DELAY:g} с, "
+                f"исполнитель: {selected_runtime.title}. Отчёт придёт по каждому посту."
+            )
+
+        async def cmd_stopreactall(message: Message) -> None:
+            task = runtime.controller.mass_task
+            if not runtime.controller.mass_running() or task is None:
+                await message.answer("Активной массовой реакции нет.")
+                return
+            task.cancel()
+            await message.answer("Остановка массовой реакции запрошена.")
+
         async def cmd_pause(message: Message) -> None:
             runtime.controller.paused = True
             await message.answer("Реакции приостановлены для всех ботов. Возобновить: /resume")
@@ -558,6 +810,9 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
             runtime.controller.paused = False
             await message.answer("Реакции возобновлены для всех ботов.")
 
+        dp.message.register(cmd_weights, Command("weights"))
+        dp.message.register(cmd_reactall, Command("reactall"))
+        dp.message.register(cmd_stopreactall, Command("stopreactall"))
         dp.message.register(cmd_pause, Command("pause"))
         dp.message.register(cmd_resume, Command("resume"))
 
@@ -570,7 +825,7 @@ async def run_one_bot(runtime: BotRuntime) -> None:
     dp = build_dispatcher(runtime)
     try:
         me = await bot.get_me()
-        runtime.label = f"bot#{runtime.index} @{me.username} (id {me.id})"
+        runtime.label = f"{runtime.title} @{me.username} (id {me.id})"
         runtime.state = "работает"
         await bot.delete_webhook(drop_pending_updates=True)
         log.info("%s: запущен", runtime.label)
@@ -591,7 +846,7 @@ async def run_one_bot(runtime: BotRuntime) -> None:
 
 
 async def supervise_bot(index: int, token: str, config: Config, total: int, controller: Controller) -> None:
-    label = f"bot#{index} (id {token.split(':', 1)[0]})"
+    label = f"{bot_title(index)} (id {token.split(':', 1)[0]})"
     delay = 2.0
     while True:
         runtime = BotRuntime(Bot(token=token), label, config, index, total, controller=controller)

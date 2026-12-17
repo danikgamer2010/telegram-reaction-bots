@@ -4,7 +4,7 @@
 
 ## Что это
 
-Публичный open-source проект: один Python-процесс запускает несколько Telegram-ботов (aiogram 3), которые ставят положительную стандартную реакцию на новые посты в каналах. Первый токен в `BOT_TOKENS` - управляющий бот: он тоже ставит реакции, но дополнительно управляет остальными через `/pause`, `/resume` и общий `/status`.
+Публичный open-source проект: один Python-процесс запускает несколько Telegram-ботов (aiogram 3), которые ставят положительную стандартную реакцию на новые посты в каналах. Первый токен в `BOT_TOKENS` - управляющий бот: он тоже ставит реакции, но дополнительно управляет остальными через `/pause`, `/resume`, `/weights`, `/reactall`, `/stopreactall` и общий `/status`. Рабочие боты нумеруются без учёта управляющего (`Рабочий бот #1` - это второй токен).
 
 ## Стек и команды
 
@@ -39,10 +39,12 @@
 - `pick_reaction(candidates, weights, rng)` - взвешенный выбор; тестируется сидом `random.Random`. Именованные веса получают указанную долю, остаток делится между остальными разрешёнными положительными реакциями.
 - `react_later` - ожидание 5-300 с, проверка паузы, `setMessageReaction` с обработкой `TelegramRetryAfter` (до 3 попыток), `BadRequest`/`Forbidden`, сетевых ошибок; неожиданные ошибки логируются и не валят процесс.
 - `BotRuntime` - состояние одного бота: бот, конфиг, `Controller`, `pending` задачи реакций, альбомы, кеш реакций каналов, `rng`, задержки. `choose_emoji` и `schedule_reaction`.
-- `Controller` - общее состояние процесса: `paused` и зарегистрированные `BotRuntime` по индексам; формирует сводный `/status`.
+- `Controller` - общее состояние процесса: `paused`, `weights` (текущие приоритеты, изначально `config.reaction_weights`), `mass_task` и зарегистрированные `BotRuntime` по индексам; формирует сводный `/status`. `mass_running()` / `start_mass()` управляют одной активной массовой реакцией и логируют исключение задачи.
+- `bot_title(index)` - "Управляющий бот" для `index == 1`, иначе "Рабочий бот #N" с `N = index - 1` (управляющий не считается рабочим). Используется в `run_one_bot` и `supervise_bot` для label.
 - `help_text(runtime)` - текст `/start` и `/help`: у управляющего бота заголовок "Управляющий бот." и управляющие команды, у рабочего - "Рабочий бот #N."; в тексте "Описание:" и список команд.
-- `status_text`, `stats_text`, `controller_stats_text`, `format_uptime` - тексты `/status` и `/stats` для рабочего и управляющего бота.
-- `build_dispatcher(runtime)` - `Dispatcher` бота: `channel_post`, `my_chat_member`, команды `/start`, `/help`, `/status`, `/stats`, `/channels`; только для управляющего (`index == 1`) ещё `/pause` и `/resume`. На все `message` навешен `OwnerOnly`. `/channels` вызывает `runtime.channels.channel_info(runtime.bot, chat_id)` по каждому разрешённому каналу.
+- `status_text`, `stats_text`, `controller_stats_text`, `format_uptime`, `weights_text` - тексты `/status`, `/stats`, `/weights` для рабочего и управляющего бота; управляющий и рабочие в сводках разделены.
+- `run_mass_reactions(runtime, chat_id, from_id, to_id, emoji_override, title, allowed)` - диапазон сообщений с задержкой `MASS_REACTION_DELAY` (10 с), отчёт владельцу по каждому посту через `send_owner_report` и итог; учитывает паузу, `RetryAfter`, обрывается при `Forbidden`/`Unauthorized`, обновляет `stats.sent/failed` канала. `MAX_MASS_REACTIONS = 5000`.
+- `build_dispatcher(runtime)` - `Dispatcher` бота: `channel_post`, `my_chat_member`, команды `/start`, `/help`, `/status`, `/stats`, `/channels`; только для управляющего (`index == 1`) ещё `/weights`, `/reactall`, `/stopreactall`, `/pause`, `/resume`. На все `message` навешен `OwnerOnly`. `/channels` вызывает `runtime.channels.channel_info(runtime.bot, chat_id)` по каждому разрешённому каналу. `/reactall` проверяет канал, диапазон, лимит, положительность и разрешённость эмодзи через `channel_info`, затем создаёт задачу `run_mass_reactions`.
 - `run_one_bot` - `get_me`, `delete_webhook(drop_pending_updates=True)`, `start_polling(allowed_updates=["channel_post", "my_chat_member", "message"], handle_signals=False, close_bot_session=False)`, отмена pending-задач и закрытие сессии в `finally`.
 - `supervise_bot` - перезапуск polling с backoff до 60 с; `TelegramUnauthorizedError` останавливает только этого бота. `run_all` создаёт общий `Controller` и запускает все задачи.
 - `RedactingFormatter`, `setup_logging` - логи в stdout с вырезанием токенов.
@@ -57,7 +59,9 @@
 - При старте `drop_pending_updates=True`: старые посты не обрабатываются.
 - Количество ботов не ограничено 20: первый токен - управляющий, остальные - рабочие; один бот тоже допустим (будет и управляющим, и рабочим).
 - Список каналов - множество `ALLOWED_CHAT_IDS`; кеш разрешённых реакций ведётся по `chat_id` отдельно, поэтому каналы могут иметь разные наборы реакций.
-- Управляющий и рабочий бот на `/start` и `/help` отвечают своим текстом с описанием и списком доступных команд; команды только для `OWNER_ID`. В заголовке управляющего бота не должно быть "1 из N" - управляющий один.
+- Управляющий и рабочий бот на `/start` и `/help` отвечают своим текстом с описанием и списком доступных команд; команды только для `OWNER_ID`. В заголовке управляющего бота не должно быть "1 из N" - управляющий один и не считается рабочим.
+- Приоритеты реакций - общее изменяемое состояние `Controller.weights`. `choose_emoji` и `status_text` читают его, а не только `config.reaction_weights`; `/weights` меняет его для всех ботов сразу, `/weights reset` возвращает `config.reaction_weights`. Валидация через `parse_reaction_weights`.
+- Массовая реакция не должна блокировать polling: она выполняется задачей в `Controller.mass_task`; одновременно разрешена только одна; `/stopreactall` отменяет задачу; отчёты идут владельцу через бота управляющего. Bot API не отдаёт историю канала, поэтому команда принимает диапазон ID сообщений, а не "все посты" автоматически. Если управляющий бот не видит канал, `/reactall` перебирает остальные `BotRuntime` и берёт первый, у которого `channel_info()` вернул данные; реакции выполняет его бот, отчёты - бот управляющего. `/channels` у управляющего тоже подставляет данные канала от другого бота, если сам их не получил.
 
 ## Как добавлять изменения
 
