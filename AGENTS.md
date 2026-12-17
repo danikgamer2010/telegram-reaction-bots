@@ -34,13 +34,15 @@
 - `Config`, `load_config`, `parse_reaction_weights` - разбор `.env`-переменных `BOT_TOKENS`, `OWNER_ID`, `ALLOWED_CHAT_IDS`, `REACTION_WEIGHTS`; ошибки `ConfigError` не содержат значений токенов.
 - `DEFAULT_REACTIONS` - официальный список `ReactionTypeEmoji`; `POSITIVE_REACTIONS` / `POSITIVE_SET` - белый список положительных реакций (32 эмодзи).
 - `AlbumDedup` - одна реакция на альбом: ключ `(chat_id, media_group_id)`, TTL 1 час.
-- `ChannelReactions` - асинхронный кеш разрешённых положительных реакций канала (TTL 1 час, общий `asyncio.Lock` на бота). `getChat(chat_id).available_reactions`: `None` означает "разрешены все эмодзи", иначе пересечение с `POSITIVE_SET`. Ошибка `getChat` возвращает `None` - пост пропускается, кеш не портится.
+- `ChannelStats`, `BotStats` - счётчики бота и каждого канала: посты, запланированные/поставленные реакции, ошибки, пропуски; `started_at` для времени работы. Сбрасываются при пересоздании `BotRuntime` (перезапуск процесса или polling).
+- `ChannelReactions` - асинхронный кеш названия канала и разрешённых положительных реакций канала (TTL 1 час, общий `asyncio.Lock` на бота). `getChat(chat_id).available_reactions`: `None` означает "разрешены все эмодзи", иначе пересечение с `POSITIVE_SET`. Ошибка `getChat` возвращает `None` - пост пропускается, кеш не портится. `channel_info()` отдаёт `(allowed, title)` для `/channels`.
 - `pick_reaction(candidates, weights, rng)` - взвешенный выбор; тестируется сидом `random.Random`. Именованные веса получают указанную долю, остаток делится между остальными разрешёнными положительными реакциями.
 - `react_later` - ожидание 5-300 с, проверка паузы, `setMessageReaction` с обработкой `TelegramRetryAfter` (до 3 попыток), `BadRequest`/`Forbidden`, сетевых ошибок; неожиданные ошибки логируются и не валят процесс.
 - `BotRuntime` - состояние одного бота: бот, конфиг, `Controller`, `pending` задачи реакций, альбомы, кеш реакций каналов, `rng`, задержки. `choose_emoji` и `schedule_reaction`.
 - `Controller` - общее состояние процесса: `paused` и зарегистрированные `BotRuntime` по индексам; формирует сводный `/status`.
-- `help_text(runtime)` - текст `/start` и `/help`: у управляющего и рабочего бота разные предназначение и список команд.
-- `build_dispatcher(runtime)` - `Dispatcher` бота: `channel_post`, `my_chat_member`, команды `/start`, `/help`, `/status`; только для управляющего (`index == 1`) ещё `/pause` и `/resume`. На все `message` навешен `OwnerOnly`.
+- `help_text(runtime)` - текст `/start` и `/help`: у управляющего бота заголовок "Управляющий бот." и управляющие команды, у рабочего - "Рабочий бот #N."; в тексте "Описание:" и список команд.
+- `status_text`, `stats_text`, `controller_stats_text`, `format_uptime` - тексты `/status` и `/stats` для рабочего и управляющего бота.
+- `build_dispatcher(runtime)` - `Dispatcher` бота: `channel_post`, `my_chat_member`, команды `/start`, `/help`, `/status`, `/stats`, `/channels`; только для управляющего (`index == 1`) ещё `/pause` и `/resume`. На все `message` навешен `OwnerOnly`. `/channels` вызывает `runtime.channels.channel_info(runtime.bot, chat_id)` по каждому разрешённому каналу.
 - `run_one_bot` - `get_me`, `delete_webhook(drop_pending_updates=True)`, `start_polling(allowed_updates=["channel_post", "my_chat_member", "message"], handle_signals=False, close_bot_session=False)`, отмена pending-задач и закрытие сессии в `finally`.
 - `supervise_bot` - перезапуск polling с backoff до 60 с; `TelegramUnauthorizedError` останавливает только этого бота. `run_all` создаёт общий `Controller` и запускает все задачи.
 - `RedactingFormatter`, `setup_logging` - логи в stdout с вырезанием токенов.
@@ -55,7 +57,7 @@
 - При старте `drop_pending_updates=True`: старые посты не обрабатываются.
 - Количество ботов не ограничено 20: первый токен - управляющий, остальные - рабочие; один бот тоже допустим (будет и управляющим, и рабочим).
 - Список каналов - множество `ALLOWED_CHAT_IDS`; кеш разрешённых реакций ведётся по `chat_id` отдельно, поэтому каналы могут иметь разные наборы реакций.
-- Управляющий и рабочий бот на `/start` и `/help` отвечают своим текстом с предназначением и списком доступных команд; команды только для `OWNER_ID`.
+- Управляющий и рабочий бот на `/start` и `/help` отвечают своим текстом с описанием и списком доступных команд; команды только для `OWNER_ID`. В заголовке управляющего бота не должно быть "1 из N" - управляющий один.
 
 ## Как добавлять изменения
 

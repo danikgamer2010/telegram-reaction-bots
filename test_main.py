@@ -170,10 +170,15 @@ def make_message(
 
 
 class FakeBot:
-    def __init__(self, available_reactions: dict[int, list[ReactionTypeEmoji] | None] | None = None):
+    def __init__(
+        self,
+        available_reactions: dict[int, list[ReactionTypeEmoji] | None] | None = None,
+        titles: dict[int, str] | None = None,
+    ):
         self.calls: list[dict] = []
         self.get_chat_calls: list[int] = []
         self.available_reactions = available_reactions or {}
+        self.titles = titles or {}
 
     async def set_message_reaction(self, **kwargs):
         self.calls.append(kwargs)
@@ -181,7 +186,10 @@ class FakeBot:
 
     async def get_chat(self, chat_id):
         self.get_chat_calls.append(chat_id)
-        return SimpleNamespace(available_reactions=self.available_reactions.get(chat_id))
+        return SimpleNamespace(
+            available_reactions=self.available_reactions.get(chat_id),
+            title=self.titles.get(chat_id),
+        )
 
 
 class FakeSession:
@@ -240,6 +248,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(call["chat_id"] == allowed_chat for call in fake_bot.calls))
         self.assertTrue(all(call["reaction"][0].emoji == "❤" for call in fake_bot.calls))
         self.assertEqual(fake_bot.get_chat_calls, [allowed_chat])
+        stats = runtime.stats.for_chat(allowed_chat)
+        self.assertEqual((stats.posts, stats.scheduled, stats.sent, stats.failed, stats.skipped), (4, 3, 3, 0, 1))
 
     async def test_uses_only_allowed_positive_reactions_per_channel(self):
         chat_a = -1001111111111
@@ -300,6 +310,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake_bot.calls, [])
         self.assertEqual(runtime.pending, set())
         self.assertEqual(fake_bot.get_chat_calls, [chat_id])
+        stats = runtime.stats.for_chat(chat_id)
+        self.assertEqual((stats.posts, stats.scheduled, stats.sent, stats.failed, stats.skipped), (1, 0, 0, 0, 1))
 
     async def test_pause_blocks_new_reactions_and_resume_enables(self):
         chat_id = -1001234567890
@@ -320,6 +332,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await bot.session.close()
         self.assertEqual([call["message_id"] for call in fake_bot.calls], [41])
+        stats = runtime.stats.for_chat(chat_id)
+        self.assertEqual((stats.posts, stats.scheduled, stats.sent, stats.failed, stats.skipped), (2, 1, 1, 0, 1))
 
     async def test_bot_leaves_only_disallowed_chats(self):
         allowed_chat = -1001234567890
@@ -359,8 +373,10 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             reaction_weights=(),
         )
         controller = app.Controller(config)
-        manager_runtime = app.BotRuntime(FakeBot(), "manager", config, 1, 2, delays=(0, 0), controller=controller)
-        worker_runtime = app.BotRuntime(FakeBot(), "worker", config, 2, 2, delays=(0, 0), controller=controller)
+        manager_bot_fake = FakeBot(titles={chat_id: "Тестовый канал"})
+        worker_bot_fake = FakeBot(titles={chat_id: "Тестовый канал"})
+        manager_runtime = app.BotRuntime(manager_bot_fake, "manager", config, 1, 2, delays=(0, 0), controller=controller)
+        worker_runtime = app.BotRuntime(worker_bot_fake, "worker", config, 2, 2, delays=(0, 0), controller=controller)
         manager_runtime.state = "работает"
         worker_runtime.state = "работает"
         controller.register(manager_runtime)
@@ -388,7 +404,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
             await send(manager_dp, manager_bot, 3, "/status")
             status = manager_session.methods[-1].text
-            self.assertIn("Ботов: 2 из 2", status)
+            self.assertIn("Ботов: 2", status)
             self.assertIn("manager", status)
             self.assertIn("worker", status)
 
@@ -403,24 +419,55 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
             await send(manager_dp, manager_bot, 6, "/start")
             manager_start = manager_session.methods[-1].text
-            self.assertIn("Управляющий бот", manager_start)
-            self.assertIn("Предназначение:", manager_start)
+            self.assertIn("Управляющий бот.", manager_start)
+            self.assertIn("Описание:", manager_start)
+            self.assertNotIn("Предназначение", manager_start)
+            self.assertNotIn("1 из 2", manager_start)
             self.assertIn("/help", manager_start)
+            self.assertIn("/stats", manager_start)
+            self.assertIn("/channels", manager_start)
             self.assertIn("/pause", manager_start)
             self.assertIn("/resume", manager_start)
 
             await send(manager_dp, manager_bot, 7, "/help")
             self.assertEqual(manager_session.methods[-1].text, manager_start)
 
-            await send(worker_dp, worker_bot, 8, "/start")
+            await send(manager_dp, manager_bot, 8, "/stats")
+            manager_stats = manager_session.methods[-1].text
+            self.assertIn("Статистика всех ботов", manager_stats)
+            self.assertIn("Итого:", manager_stats)
+            self.assertIn("manager", manager_stats)
+            self.assertIn("worker", manager_stats)
+
+            await send(manager_dp, manager_bot, 9, "/channels")
+            manager_channels = manager_session.methods[-1].text
+            self.assertIn("Тестовый канал", manager_channels)
+            self.assertIn(str(chat_id), manager_channels)
+            self.assertIn("положительных реакций разрешено 32", manager_channels)
+
+            await send(worker_dp, worker_bot, 10, "/start")
             worker_start = worker_session.methods[-1].text
-            self.assertIn("Предназначение:", worker_start)
+            self.assertIn("Рабочий бот #2.", worker_start)
+            self.assertIn("Описание:", worker_start)
+            self.assertNotIn("1 из 2", worker_start)
             self.assertIn("положительную реакцию", worker_start)
             self.assertIn("/help", worker_start)
             self.assertIn("/status", worker_start)
+            self.assertIn("/stats", worker_start)
+            self.assertIn("/channels", worker_start)
 
-            await send(worker_dp, worker_bot, 9, "/help")
+            await send(worker_dp, worker_bot, 11, "/help")
             self.assertEqual(worker_session.methods[-1].text, worker_start)
+
+            await send(worker_dp, worker_bot, 12, "/stats")
+            worker_stats = worker_session.methods[-1].text
+            self.assertIn("Постов получено: 0", worker_stats)
+            self.assertIn("В очереди: 0", worker_stats)
+
+            await send(worker_dp, worker_bot, 13, "/channels")
+            worker_channels = worker_session.methods[-1].text
+            self.assertIn("Тестовый канал", worker_channels)
+            self.assertIn(str(chat_id), worker_channels)
         finally:
             await manager_bot.session.close()
             await worker_bot.session.close()

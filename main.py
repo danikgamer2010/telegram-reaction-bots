@@ -67,6 +67,28 @@ class Config:
     reaction_weights: tuple[tuple[str, int], ...]
 
 
+@dataclass
+class ChannelStats:
+    posts: int = 0
+    scheduled: int = 0
+    sent: int = 0
+    failed: int = 0
+    skipped: int = 0
+
+
+class BotStats:
+    def __init__(self, channel_ids):
+        self.started_at = time.monotonic()
+        self.channels: dict[int, ChannelStats] = {chat_id: ChannelStats() for chat_id in channel_ids}
+
+    def for_chat(self, chat_id: int) -> ChannelStats:
+        return self.channels.setdefault(chat_id, ChannelStats())
+
+    def totals(self) -> dict[str, int]:
+        keys = ("posts", "scheduled", "sent", "failed", "skipped")
+        return {key: sum(getattr(stats, key) for stats in self.channels.values()) for key in keys}
+
+
 def _parse_int_list(raw: str, name: str) -> frozenset[int]:
     result = set()
     for part in raw.split(","):
@@ -165,26 +187,27 @@ class AlbumDedup:
 
 
 class ChannelReactions:
-    """Кеширует положительные реакции, разрешённые в конкретном канале."""
+    """Кеширует название канала и разрешённые положительные реакции."""
 
     def __init__(self, ttl: float = REACTIONS_CACHE_TTL):
         self.ttl = ttl
-        self._cache: dict[int, tuple[tuple[str, ...], float]] = {}
+        self._cache: dict[int, tuple[tuple[str, ...], str, float]] = {}
         self._lock = asyncio.Lock()
 
-    async def allowed(self, bot: Bot, chat_id: int) -> tuple[str, ...] | None:
+    async def _info(self, bot: Bot, chat_id: int) -> tuple[tuple[str, ...], str] | None:
         cached = self._cache.get(chat_id)
-        if cached and time.monotonic() - cached[1] < self.ttl:
-            return cached[0]
+        if cached and time.monotonic() - cached[2] < self.ttl:
+            return cached[0], cached[1]
         async with self._lock:
             cached = self._cache.get(chat_id)
-            if cached and time.monotonic() - cached[1] < self.ttl:
-                return cached[0]
+            if cached and time.monotonic() - cached[2] < self.ttl:
+                return cached[0], cached[1]
             try:
                 chat = await bot.get_chat(chat_id)
             except TelegramAPIError as e:
-                log.warning("Не удалось получить разрешённые реакции чата %s: %s", chat_id, e)
+                log.warning("Не удалось получить данные чата %s: %s", chat_id, e)
                 return None
+            title = getattr(chat, "title", None) or f"Канал {chat_id}"
             available = getattr(chat, "available_reactions", None)
             if available is None:
                 allowed = POSITIVE_REACTIONS
@@ -196,8 +219,15 @@ class ChannelReactions:
                         if emoji in POSITIVE_SET:
                             allowed_set.add(emoji)
                 allowed = tuple(emoji for emoji in POSITIVE_REACTIONS if emoji in allowed_set)
-            self._cache[chat_id] = (allowed, time.monotonic())
-            return allowed
+            self._cache[chat_id] = (allowed, title, time.monotonic())
+            return allowed, title
+
+    async def allowed(self, bot: Bot, chat_id: int) -> tuple[str, ...] | None:
+        info = await self._info(bot, chat_id)
+        return None if info is None else info[0]
+
+    async def channel_info(self, bot: Bot, chat_id: int) -> tuple[tuple[str, ...], str] | None:
+        return await self._info(bot, chat_id)
 
 
 def pick_reaction(candidates, weights, rng) -> str | None:
@@ -227,43 +257,52 @@ class OwnerOnly(Filter):
         return message.from_user is not None and message.from_user.id == self.owner_id
 
 
-async def react_later(bot: Bot, chat_id: int, message_id: int, emoji: str, delay: float, label: str, controller=None) -> None:
+async def react_later(runtime, chat_id: int, message_id: int, emoji: str, delay: float) -> None:
     await asyncio.sleep(delay)
-    if controller is not None and controller.paused:
+    label = runtime.label
+    stats = runtime.stats.for_chat(chat_id)
+    if runtime.controller.paused:
+        stats.skipped += 1
         log.info("%s: реакции на паузе, пропускаю %s для %s/%s", label, emoji, chat_id, message_id)
         return
     attempts = 3
     for attempt in range(1, attempts + 1):
         try:
-            await bot.set_message_reaction(
+            await runtime.bot.set_message_reaction(
                 chat_id=chat_id,
                 message_id=message_id,
                 reaction=[ReactionTypeEmoji(emoji=emoji)],
             )
         except TelegramRetryAfter as e:
             if attempt == attempts:
+                stats.failed += 1
                 log.warning("%s: Telegram просит подождать %s с, попытки исчерпаны", label, e.retry_after)
                 return
             wait = e.retry_after + random.uniform(0.5, 1.5)
             log.warning("%s: лимит Telegram, повтор через %.1f с", label, wait)
             await asyncio.sleep(wait)
         except (TelegramBadRequest, TelegramForbiddenError) as e:
+            stats.failed += 1
             log.warning("%s: не удалось поставить реакцию на %s/%s: %s", label, chat_id, message_id, e)
             return
         except TelegramNetworkError as e:
             if attempt == attempts:
+                stats.failed += 1
                 log.warning("%s: сеть недоступна, реакция на %s/%s пропущена: %s", label, chat_id, message_id, e)
                 return
             await asyncio.sleep(2 * attempt)
         except asyncio.CancelledError:
             raise
         except TelegramAPIError as e:
+            stats.failed += 1
             log.warning("%s: ошибка Telegram при реакции на %s/%s: %s", label, chat_id, message_id, e)
             return
         except Exception:
+            stats.failed += 1
             log.exception("%s: неожиданная ошибка при реакции на %s/%s", label, chat_id, message_id)
             return
         else:
+            stats.sent += 1
             log.info("%s: реакция %s на сообщение %s в чате %s (задержка %.1f с)", label, emoji, message_id, chat_id, delay)
             return
 
@@ -285,6 +324,7 @@ class BotRuntime:
         self.pending: set[asyncio.Task] = set()
         self.albums = AlbumDedup()
         self.channels = ChannelReactions()
+        self.stats = BotStats(config.allowed_chat_ids)
 
     async def choose_emoji(self, chat_id: int) -> str | None:
         allowed = await self.channels.allowed(self.bot, chat_id)
@@ -298,7 +338,8 @@ class BotRuntime:
 
     def schedule_reaction(self, chat_id: int, message_id: int, emoji: str) -> asyncio.Task:
         delay = self.rng.uniform(*self.delays)
-        task = asyncio.create_task(react_later(self.bot, chat_id, message_id, emoji, delay, self.label, self.controller))
+        self.stats.for_chat(chat_id).scheduled += 1
+        task = asyncio.create_task(react_later(self, chat_id, message_id, emoji, delay))
         self.pending.add(task)
         task.add_done_callback(self.pending.discard)
         log.debug("%s: реакция %s на %s/%s запланирована через %.1f с", self.label, emoji, chat_id, message_id, delay)
@@ -319,7 +360,7 @@ class Controller:
     def status_text(self) -> str:
         lines = [
             f"Реакции: {'на паузе' if self.paused else 'включены'}",
-            f"Ботов: {len(self.runtimes)} из {len(self.config.tokens)}",
+            f"Ботов: {len(self.runtimes)}",
         ]
         for index in sorted(self.runtimes):
             runtime = self.runtimes[index]
@@ -327,6 +368,16 @@ class Controller:
             lines.append(f"#{index} {runtime.label}{role}: {runtime.state}, ожидают: {len(runtime.pending)}")
         lines.append("Разрешённые чаты: " + ", ".join(str(chat_id) for chat_id in sorted(self.config.allowed_chat_ids)))
         return "\n".join(lines)
+
+
+def format_uptime(seconds: float) -> str:
+    seconds = int(max(0.0, seconds))
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    if days:
+        return f"{days} д {hours:02d}:{minutes:02d}:{seconds:02d}"
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
 def status_text(runtime: BotRuntime) -> str:
@@ -337,7 +388,7 @@ def status_text(runtime: BotRuntime) -> str:
     else:
         weights = "равномерно"
     return "\n".join([
-        f"{runtime.label}: {runtime.state} (бот {runtime.index} из {runtime.total})",
+        f"{runtime.label}: {runtime.state}",
         f"Реакции: {'на паузе' if runtime.controller.paused else 'включены'}",
         f"Разрешённые чаты: {chats}",
         f"Положительных реакций в списке: {len(POSITIVE_REACTIONS)}",
@@ -347,26 +398,70 @@ def status_text(runtime: BotRuntime) -> str:
     ])
 
 
+def stats_text(runtime: BotRuntime) -> str:
+    totals = runtime.stats.totals()
+    return "\n".join([
+        f"{runtime.label}: статистика",
+        f"Время работы: {format_uptime(time.monotonic() - runtime.stats.started_at)}",
+        f"Реакции: {'на паузе' if runtime.controller.paused else 'включены'}",
+        f"Постов получено: {totals['posts']}",
+        f"Реакций запланировано: {totals['scheduled']}",
+        f"Реакций поставлено: {totals['sent']}",
+        f"Ошибок: {totals['failed']}",
+        f"Пропущено: {totals['skipped']}",
+        f"В очереди: {len(runtime.pending)}",
+    ])
+
+
+def controller_stats_text(controller: Controller) -> str:
+    lines = [
+        f"Статистика всех ботов (реакции: {'на паузе' if controller.paused else 'включены'}):",
+        f"Ботов: {len(controller.runtimes)}",
+    ]
+    total = {"posts": 0, "scheduled": 0, "sent": 0, "failed": 0, "skipped": 0}
+    pending_total = 0
+    for index in sorted(controller.runtimes):
+        runtime = controller.runtimes[index]
+        totals = runtime.stats.totals()
+        for key in total:
+            total[key] += totals[key]
+        pending_total += len(runtime.pending)
+        role = " (управляющий)" if runtime.is_manager else ""
+        lines.append(
+            f"#{index} {runtime.label}{role}: постов {totals['posts']}, реакций {totals['sent']}, "
+            f"ошибок {totals['failed']}, пропущено {totals['skipped']}, в очереди {len(runtime.pending)}"
+        )
+    lines.append(
+        f"Итого: постов {total['posts']}, реакций {total['sent']}, ошибок {total['failed']}, "
+        f"пропущено {total['skipped']}, в очереди {pending_total}"
+    )
+    return "\n".join(lines)
+
+
 def help_text(runtime: BotRuntime) -> str:
     if runtime.is_manager:
         return "\n".join([
-            f"Управляющий бот #{runtime.index} из {runtime.total}.",
-            "Предназначение: ставит положительные реакции на новые посты в разрешённых каналах и управляет всеми ботами процесса.",
+            "Управляющий бот.",
+            "Описание: ставит положительные реакции на новые посты в разрешённых каналах и управляет всеми ботами процесса.",
             "Команды:",
-            "/start - предназначение бота и эта справка",
+            "/start - описание бота и эта справка",
             "/help - эта справка",
             "/status - сводка по всем ботам, паузе и ожидающим реакциям",
+            "/stats - статистика по всем ботам",
+            "/channels - каналы, в которых работают боты, и статистика по ним",
             "/pause - приостановить реакции всех ботов",
             "/resume - возобновить реакции всех ботов",
             "Команды работают только для OWNER_ID.",
         ])
     return "\n".join([
-        f"Бот #{runtime.index} из {runtime.total}.",
-        "Предназначение: ставит случайную положительную реакцию из разрешённых в канале на каждый новый пост с задержкой 5-300 секунд; на альбом ставит одну реакцию.",
+        f"Рабочий бот #{runtime.index}.",
+        "Описание: ставит случайную положительную реакцию из разрешённых в канале на каждый новый пост с задержкой 5-300 секунд; на альбом ставит одну реакцию.",
         "Команды:",
-        "/start - предназначение бота и эта справка",
+        "/start - описание бота и эта справка",
         "/help - эта справка",
         "/status - состояние и настройки этого бота",
+        "/stats - статистика этого бота",
+        "/channels - каналы, в которых работает этот бот, и статистика по ним",
         "Управление всеми ботами: /pause и /resume через управляющего бота.",
         "Команды работают только для OWNER_ID.",
     ])
@@ -380,12 +475,17 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
     async def on_channel_post(message: Message) -> None:
         if message.chat.id not in config.allowed_chat_ids:
             return
+        stats = runtime.stats.for_chat(message.chat.id)
+        stats.posts += 1
         if runtime.controller.paused:
+            stats.skipped += 1
             return
         if message.media_group_id and not runtime.albums.is_first(message.chat.id, message.media_group_id):
+            stats.skipped += 1
             return
         emoji = await runtime.choose_emoji(message.chat.id)
         if emoji is None:
+            stats.skipped += 1
             return
         runtime.schedule_reaction(message.chat.id, message.message_id, emoji)
 
@@ -413,6 +513,30 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
         else:
             await message.answer(status_text(runtime))
 
+    async def cmd_stats(message: Message) -> None:
+        if runtime.is_manager:
+            await message.answer(controller_stats_text(runtime.controller))
+        else:
+            await message.answer(stats_text(runtime))
+
+    async def cmd_channels(message: Message) -> None:
+        lines = [f"Каналы бота {runtime.label}:"]
+        for chat_id in sorted(config.allowed_chat_ids):
+            info = await runtime.channels.channel_info(runtime.bot, chat_id)
+            stats = runtime.stats.for_chat(chat_id)
+            if info is None:
+                lines.append(
+                    f"- {chat_id}: данные канала недоступны; постов {stats.posts}, реакций {stats.sent}, "
+                    f"ошибок {stats.failed}, пропущено {stats.skipped}"
+                )
+            else:
+                allowed, title = info
+                lines.append(
+                    f"- {title} ({chat_id}): положительных реакций разрешено {len(allowed)}; "
+                    f"постов {stats.posts}, реакций {stats.sent}, ошибок {stats.failed}, пропущено {stats.skipped}"
+                )
+        await message.answer("\n".join(lines))
+
     async def on_error(event: ErrorEvent) -> bool:
         log.error("%s: ошибка обработки обновления: %s", runtime.label, event.exception, exc_info=event.exception)
         return True
@@ -422,6 +546,8 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
     dp.message.register(cmd_help, Command("start"))
     dp.message.register(cmd_help, Command("help"))
     dp.message.register(cmd_status, Command("status"))
+    dp.message.register(cmd_stats, Command("stats"))
+    dp.message.register(cmd_channels, Command("channels"))
 
     if runtime.is_manager:
         async def cmd_pause(message: Message) -> None:
