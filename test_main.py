@@ -17,6 +17,7 @@ from aiogram.types import (
     ChatMemberMember,
     ChatMemberUpdated,
     Message,
+    MessageOriginChannel,
     ReactionTypeEmoji,
     Update,
     User,
@@ -162,6 +163,7 @@ def make_message(
     user_id: int | None = None,
     media_group_id: str | None = None,
     text: str | None = None,
+    forward_origin: MessageOriginChannel | None = None,
 ) -> Message:
     user = User(id=user_id, is_bot=False, first_name="User") if user_id is not None else None
     return Message(
@@ -171,6 +173,7 @@ def make_message(
         from_user=user,
         media_group_id=media_group_id,
         text=text,
+        forward_origin=forward_origin,
     )
 
 
@@ -483,6 +486,61 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(reports), 2)
         self.assertIn("✅", reports[0])
         self.assertIn("Массовая реакция завершена", reports[1])
+
+    async def test_forwarded_post_reactions_use_all_available_bots(self):
+        chat_id = -1001234567890
+        config = app.Config(
+            tokens=(fake_token(1), fake_token(2)),
+            owner_id=42,
+            allowed_chat_ids=frozenset({chat_id}),
+            reaction_weights=(),
+        )
+        controller = app.Controller(config)
+        manager_fake = FakeBot(titles={chat_id: "Тестовый канал"})
+        worker_fake = FakeBot(titles={chat_id: "Тестовый канал"})
+        manager_runtime = app.BotRuntime(manager_fake, "manager", config, 1, 2, delays=(0, 0), controller=controller)
+        worker_runtime = app.BotRuntime(worker_fake, "worker", config, 2, 2, delays=(0, 0), controller=controller)
+        controller.register(manager_runtime)
+        controller.register(worker_runtime)
+        dp = app.build_dispatcher(manager_runtime)
+        session = FakeSession()
+        bot = Bot(token=fake_token(1), session=session)
+        origin = MessageOriginChannel(
+            type="channel",
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=chat_id, type="channel"),
+            message_id=77,
+        )
+        forwarded = make_message(42, 201, user_id=42, forward_origin=origin)
+        bad_origin = MessageOriginChannel(
+            type="channel",
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=-1009999999999, type="channel"),
+            message_id=88,
+        )
+        bad_forwarded = make_message(42, 202, user_id=42, forward_origin=bad_origin)
+        try:
+            with patch.object(app, "MASS_REACTION_DELAY", 0.0):
+                await dp.feed_update(bot, Update(update_id=1, message=forwarded))
+                self.assertIn("Пересланный пост 77", session.methods[-1].text)
+                self.assertIn("ботов: 2", session.methods[-1].text)
+                task = controller.mass_task
+                self.assertIsNotNone(task)
+                await task
+                await asyncio.sleep(0)
+            self.assertIsNone(controller.mass_task)
+            self.assertEqual([call["message_id"] for call in manager_fake.calls], [77])
+            self.assertEqual([call["message_id"] for call in worker_fake.calls], [77])
+            reports = [item["text"] for item in manager_fake.messages]
+            self.assertEqual(len(reports), 3)
+            self.assertTrue(all("✅" in text for text in reports[:2]))
+            self.assertIn("ботов 2, успешно 2, ошибок 0", reports[-1])
+
+            await dp.feed_update(bot, Update(update_id=2, message=bad_forwarded))
+            self.assertIn("не входит", session.methods[-1].text)
+            self.assertIsNone(controller.mass_task)
+        finally:
+            await bot.session.close()
 
     async def test_manager_commands_control_all_bots(self):
         chat_id = -1001234567890

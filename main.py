@@ -17,7 +17,7 @@ from aiogram.exceptions import (
     TelegramUnauthorizedError,
 )
 from aiogram.filters import Command, Filter
-from aiogram.types import ChatMemberUpdated, ErrorEvent, Message, ReactionTypeEmoji
+from aiogram.types import ChatMemberUpdated, ErrorEvent, Message, MessageOriginChannel, ReactionTypeEmoji
 from dotenv import load_dotenv
 
 MIN_DELAY = 5.0
@@ -257,6 +257,27 @@ class OwnerOnly(Filter):
 
     async def __call__(self, message: Message) -> bool:
         return message.from_user is not None and message.from_user.id == self.owner_id
+
+
+def forwarded_channel_post(message: Message) -> tuple[int, int] | None:
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        if isinstance(origin, MessageOriginChannel) or getattr(origin, "type", None) == "channel":
+            chat = getattr(origin, "chat", None)
+            message_id = getattr(origin, "message_id", None)
+            if chat is not None and message_id is not None:
+                return chat.id, message_id
+        return None
+    chat = getattr(message, "forward_from_chat", None)
+    message_id = getattr(message, "forward_from_message_id", None)
+    if chat is not None and message_id is not None:
+        return chat.id, message_id
+    return None
+
+
+class ForwardedChannelPost(Filter):
+    async def __call__(self, message: Message) -> bool:
+        return forwarded_channel_post(message) is not None
 
 
 async def react_later(runtime, chat_id: int, message_id: int, emoji: str, delay: float) -> None:
@@ -504,6 +525,7 @@ def help_text(runtime: BotRuntime) -> str:
             "/stopreactall - остановить массовую реакцию",
             "/pause - приостановить реакции всех ботов",
             "/resume - возобновить реакции всех ботов",
+            "Также можно переслать пост из разрешённого канала управляющему боту - все доступные боты поставят на него реакции по очереди.",
             "Команды работают только для OWNER_ID.",
         ])
     return "\n".join([
@@ -642,6 +664,32 @@ async def run_mass_reactions(executors, chat_id: int, from_id: int, to_id: int,
         await send_owner_report(report_bot, owner_id, f"Массовая реакция прервана ошибкой: {e}")
 
 
+async def collect_mass_executors(runtime: BotRuntime, chat_id: int, emoji_override: str | None = None):
+    available: list[tuple[BotRuntime, tuple[str, ...]]] = []
+    channel_found = False
+    title = ""
+    candidates = [runtime] + [rt for idx, rt in sorted(runtime.controller.runtimes.items()) if rt is not runtime]
+    for candidate in candidates:
+        info = await candidate.channels.channel_info(candidate.bot, chat_id)
+        if info is None:
+            continue
+        channel_found = True
+        allowed_for_bot, candidate_title = info
+        title = title or candidate_title
+        if not allowed_for_bot:
+            continue
+        if emoji_override is not None and emoji_override not in allowed_for_bot:
+            continue
+        available.append((candidate, allowed_for_bot))
+    if available:
+        return available, title, None
+    if channel_found and emoji_override is not None:
+        return [], title, f"Реакция {emoji_override} не разрешена в канале {title} ({chat_id})."
+    if channel_found:
+        return [], title, f"В канале {title} ({chat_id}) нет разрешённых положительных реакций."
+    return [], "", "Ни один бот не видит канал. Проверьте, что боты добавлены администраторами в канал."
+
+
 def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
     config = runtime.config
     dp = Dispatcher()
@@ -723,6 +771,37 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
         log.error("%s: ошибка обработки обновления: %s", runtime.label, event.exception, exc_info=event.exception)
         return True
 
+    if runtime.is_manager:
+        async def on_forwarded_post(message: Message) -> None:
+            target = forwarded_channel_post(message)
+            if target is None:
+                return
+            chat_id, post_id = target
+            if chat_id not in config.allowed_chat_ids:
+                await message.answer("Этот канал не входит в ALLOWED_CHAT_IDS.")
+                return
+            controller = runtime.controller
+            if controller.mass_running():
+                await message.answer("Массовая реакция уже выполняется. Остановить: /stopreactall")
+                return
+            available, title, error = await collect_mass_executors(runtime, chat_id)
+            if error is not None:
+                await message.answer(error)
+                return
+            task = asyncio.create_task(run_mass_reactions(
+                available, chat_id, post_id, post_id, None, title,
+                report_bot=runtime.bot,
+            ))
+            controller.start_mass(task)
+            bot_titles = ", ".join(executor.title for executor, _ in available)
+            await message.answer(
+                f"Пересланный пост {post_id} из {title} ({chat_id}). Запускаю реакции: "
+                f"ботов: {len(available)} ({bot_titles}), задержка {MASS_REACTION_DELAY:g} с. "
+                "Отчёт придёт по каждой реакции."
+            )
+
+        dp.message.register(on_forwarded_post, ForwardedChannelPost())
+
     dp.channel_post.register(on_channel_post)
     dp.my_chat_member.register(on_my_chat_member)
     dp.message.register(cmd_help, Command("start"))
@@ -782,31 +861,9 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
             if emoji_override is not None and emoji_override not in POSITIVE_SET:
                 await message.answer("Можно указать только стандартную положительную реакцию.")
                 return
-            available: list[tuple[BotRuntime, tuple[str, ...]]] = []
-            channel_found = False
-            title = ""
-            candidates = [runtime] + [rt for idx, rt in sorted(controller.runtimes.items()) if rt is not runtime]
-            for candidate in candidates:
-                info = await candidate.channels.channel_info(candidate.bot, chat_id)
-                if info is None:
-                    continue
-                channel_found = True
-                allowed_for_bot, candidate_title = info
-                title = title or candidate_title
-                if not allowed_for_bot:
-                    continue
-                if emoji_override is not None and emoji_override not in allowed_for_bot:
-                    continue
-                available.append((candidate, allowed_for_bot))
-            if not available:
-                if channel_found and emoji_override is not None:
-                    await message.answer(f"Реакция {emoji_override} не разрешена в канале {title} ({chat_id}).")
-                elif channel_found:
-                    await message.answer(f"В канале {title} ({chat_id}) нет разрешённых положительных реакций.")
-                else:
-                    await message.answer(
-                        "Ни один бот не видит канал. Проверьте, что боты добавлены администраторами в канал."
-                    )
+            available, title, error = await collect_mass_executors(runtime, chat_id, emoji_override)
+            if error is not None:
+                await message.answer(error)
                 return
             task = asyncio.create_task(run_mass_reactions(
                 available, chat_id, from_id, to_id, emoji_override, title,
