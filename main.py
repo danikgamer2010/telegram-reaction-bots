@@ -500,7 +500,7 @@ def help_text(runtime: BotRuntime) -> str:
             "/stats - статистика по всем ботам",
             "/channels - каналы, в которых работают боты, и статистика по ним",
             "/weights - показать приоритеты реакций; /weights ❤️:90,🔥:5 - установить; /weights reset - сбросить к .env",
-            "/reactall <chat_id> <from_id> <to_id> [эмодзи] - реакции на диапазон постов с задержкой 10 с и отчётом по каждому посту",
+            "/reactall <chat_id> <from_id> <to_id> [эмодзи] - реакции от всех доступных ботов на диапазон постов с задержкой 10 с и отчётом по каждой реакции",
             "/stopreactall - остановить массовую реакцию",
             "/pause - приостановить реакции всех ботов",
             "/resume - возобновить реакции всех ботов",
@@ -534,81 +534,105 @@ async def send_owner_report(bot, owner_id: int, text: str) -> None:
         log.warning("Не удалось отправить отчёт владельцу: %s", e)
 
 
-async def run_mass_reactions(runtime: BotRuntime, chat_id: int, from_id: int, to_id: int,
-                             emoji_override: str | None, title: str, allowed: tuple[str, ...],
-                             report_bot=None) -> None:
-    owner_id = runtime.config.owner_id
-    bot = runtime.bot
-    report_bot = report_bot or bot
-    stats = runtime.stats.for_chat(chat_id)
-    total = to_id - from_id + 1
+async def mass_set_reaction(runtime: BotRuntime, chat_id: int, message_id: int, emoji: str) -> tuple[str | None, str | None]:
+    error = None
+    abort_reason = None
+    for attempt in range(1, 4):
+        try:
+            await runtime.bot.set_message_reaction(
+                chat_id=chat_id,
+                message_id=message_id,
+                reaction=[ReactionTypeEmoji(emoji=emoji)],
+            )
+        except TelegramRetryAfter as e:
+            if attempt == 3:
+                error = f"Telegram просит подождать {e.retry_after} с"
+                break
+            await asyncio.sleep(e.retry_after + 1.0)
+        except TelegramForbiddenError as e:
+            error = str(e)
+            abort_reason = f"нет доступа к каналу: {e}"
+            break
+        except TelegramUnauthorizedError as e:
+            error = str(e)
+            abort_reason = f"токен отклонён: {e}"
+            break
+        except TelegramNetworkError as e:
+            if attempt == 3:
+                error = str(e)
+                break
+            await asyncio.sleep(2 * attempt)
+        except TelegramBadRequest as e:
+            error = str(e)
+            break
+        except TelegramAPIError as e:
+            error = str(e)
+            break
+        else:
+            return None, None
+    return error, abort_reason
+
+
+async def run_mass_reactions(executors, chat_id: int, from_id: int, to_id: int,
+                             emoji_override: str | None, title: str, report_bot=None) -> None:
+    if not executors:
+        return
+    executors = list(executors)
+    owner_id = executors[0][0].config.owner_id
+    report_bot = report_bot or executors[0][0].bot
+    initial_bots = len(executors)
+    total_posts = to_id - from_id + 1
     sent = 0
     failed = 0
     aborted = False
     try:
         for pos, message_id in enumerate(range(from_id, to_id + 1), 1):
-            while runtime.controller.paused:
-                await asyncio.sleep(1.0)
-            if emoji_override:
-                emoji = emoji_override
-            else:
-                emoji = pick_reaction(allowed, runtime.controller.weights, runtime.rng) or allowed[0]
-            error = None
-            abort_reason = None
-            for attempt in range(1, 4):
-                try:
-                    await bot.set_message_reaction(
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        reaction=[ReactionTypeEmoji(emoji=emoji)],
-                    )
-                except TelegramRetryAfter as e:
-                    if attempt == 3:
-                        error = f"Telegram просит подождать {e.retry_after} с"
-                        break
-                    await asyncio.sleep(e.retry_after + 1.0)
-                except TelegramForbiddenError as e:
-                    error = str(e)
-                    abort_reason = f"нет доступа к каналу: {e}"
-                    break
-                except TelegramUnauthorizedError as e:
-                    error = str(e)
-                    abort_reason = f"токен отклонён: {e}"
-                    break
-                except TelegramNetworkError as e:
-                    if attempt == 3:
-                        error = str(e)
-                        break
-                    await asyncio.sleep(2 * attempt)
-                except TelegramBadRequest as e:
-                    error = str(e)
-                    break
-                except TelegramAPIError as e:
-                    error = str(e)
-                    break
+            index = 0
+            while index < len(executors):
+                runtime, allowed = executors[index]
+                while runtime.controller.paused:
+                    await asyncio.sleep(1.0)
+                if emoji_override:
+                    emoji = emoji_override
                 else:
-                    break
-            if error is None:
-                stats.sent += 1
-                sent += 1
-                report = f"[{pos}/{total}] ✅ Пост {message_id} в {title} ({chat_id}): реакция {emoji}"
-            else:
-                stats.failed += 1
-                failed += 1
-                clean_error = TOKEN_RE.sub("<token>", error)[:300]
-                report = f"[{pos}/{total}] ❌ Пост {message_id} в {title} ({chat_id}): {clean_error}"
-            log.info("Массовая реакция: %s", report)
-            await send_owner_report(report_bot, owner_id, report)
-            if abort_reason is not None:
-                await send_owner_report(report_bot, owner_id, f"Массовая реакция остановлена: {abort_reason}")
+                    emoji = pick_reaction(allowed, runtime.controller.weights, runtime.rng) or allowed[0]
+                error, abort_reason = await mass_set_reaction(runtime, chat_id, message_id, emoji)
+                stats = runtime.stats.for_chat(chat_id)
+                if error is None:
+                    stats.sent += 1
+                    sent += 1
+                    report = (
+                        f"Пост {message_id} ({pos}/{total_posts}) в {title} ({chat_id}) | "
+                        f"{runtime.title}: ✅ реакция {emoji}"
+                    )
+                else:
+                    stats.failed += 1
+                    failed += 1
+                    clean_error = TOKEN_RE.sub("<token>", error)[:300]
+                    report = (
+                        f"Пост {message_id} ({pos}/{total_posts}) в {title} ({chat_id}) | "
+                        f"{runtime.title}: ❌ {clean_error}"
+                    )
+                log.info("Массовая реакция: %s", report)
+                await send_owner_report(report_bot, owner_id, report)
+                if abort_reason is not None:
+                    await send_owner_report(
+                        report_bot, owner_id,
+                        f"{runtime.title} отключён от массовой реакции: {abort_reason}",
+                    )
+                    executors.pop(index)
+                else:
+                    index += 1
+                if pos < total_posts or index < len(executors):
+                    await asyncio.sleep(MASS_REACTION_DELAY)
+            if not executors:
                 aborted = True
                 break
-            if pos < total:
-                await asyncio.sleep(MASS_REACTION_DELAY)
         if not aborted:
             await send_owner_report(
                 report_bot, owner_id,
-                f"Массовая реакция завершена: посты {from_id}-{to_id}, успешно {sent}, ошибок {failed}",
+                f"Массовая реакция завершена: посты {from_id}-{to_id}, ботов {initial_bots}, "
+                f"успешно {sent}, ошибок {failed}",
             )
     except asyncio.CancelledError:
         log.info("Массовая реакция остановлена пользователем")
@@ -758,40 +782,42 @@ def build_dispatcher(runtime: BotRuntime) -> Dispatcher:
             if emoji_override is not None and emoji_override not in POSITIVE_SET:
                 await message.answer("Можно указать только стандартную положительную реакцию.")
                 return
-            selected_runtime = None
-            allowed: tuple[str, ...] = ()
+            available: list[tuple[BotRuntime, tuple[str, ...]]] = []
+            channel_found = False
             title = ""
             candidates = [runtime] + [rt for idx, rt in sorted(controller.runtimes.items()) if rt is not runtime]
             for candidate in candidates:
                 info = await candidate.channels.channel_info(candidate.bot, chat_id)
-                if info is not None:
-                    selected_runtime = candidate
-                    allowed, title = info
-                    break
-            if selected_runtime is None:
-                await message.answer(
-                    "Не удалось получить данные канала ни одним ботом. "
-                    "Проверьте, что хотя бы один бот добавлен администратором в канал."
-                )
-                return
-            if not allowed:
-                await message.answer(f"В канале {title} ({chat_id}) нет разрешённых положительных реакций.")
-                return
-            if emoji_override is not None and emoji_override not in allowed:
-                await message.answer(
-                    f"Реакция {emoji_override} не разрешена в канале {title} ({chat_id}). "
-                    f"Доступные положительные: {' '.join(allowed)}"
-                )
+                if info is None:
+                    continue
+                channel_found = True
+                allowed_for_bot, candidate_title = info
+                title = title or candidate_title
+                if not allowed_for_bot:
+                    continue
+                if emoji_override is not None and emoji_override not in allowed_for_bot:
+                    continue
+                available.append((candidate, allowed_for_bot))
+            if not available:
+                if channel_found and emoji_override is not None:
+                    await message.answer(f"Реакция {emoji_override} не разрешена в канале {title} ({chat_id}).")
+                elif channel_found:
+                    await message.answer(f"В канале {title} ({chat_id}) нет разрешённых положительных реакций.")
+                else:
+                    await message.answer(
+                        "Ни один бот не видит канал. Проверьте, что боты добавлены администраторами в канал."
+                    )
                 return
             task = asyncio.create_task(run_mass_reactions(
-                selected_runtime, chat_id, from_id, to_id, emoji_override, title, allowed,
+                available, chat_id, from_id, to_id, emoji_override, title,
                 report_bot=runtime.bot,
             ))
             controller.start_mass(task)
+            bot_titles = ", ".join(executor.title for executor, _ in available)
             await message.answer(
                 f"Запускаю массовые реакции: {title} ({chat_id}), посты {from_id}-{to_id}, "
-                f"эмодзи: {emoji_override or 'случайно по приоритетам'}, задержка {MASS_REACTION_DELAY:g} с, "
-                f"исполнитель: {selected_runtime.title}. Отчёт придёт по каждому посту."
+                f"ботов: {len(available)} ({bot_titles}), эмодзи: {emoji_override or 'случайно по приоритетам'}, "
+                f"задержка {MASS_REACTION_DELAY:g} с. Отчёт придёт по каждой реакции."
             )
 
         async def cmd_stopreactall(message: Message) -> None:

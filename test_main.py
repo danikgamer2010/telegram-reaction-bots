@@ -393,7 +393,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(info)
         allowed, title = info
         with patch.object(app, "MASS_REACTION_DELAY", 0.0):
-            await app.run_mass_reactions(runtime, chat_id, 10, 12, "❤", title, allowed)
+            await app.run_mass_reactions([(runtime, allowed)], chat_id, 10, 12, "❤", title)
 
         reports = [item["text"] for item in fake_bot.messages]
         self.assertEqual(len(reports), 4)
@@ -406,6 +406,41 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("успешно 2, ошибок 1", reports[3])
         stats = runtime.stats.for_chat(chat_id)
         self.assertEqual((stats.sent, stats.failed), (2, 1))
+
+    async def test_mass_reaction_uses_all_available_bots(self):
+        chat_id = -1001234567890
+        config = app.Config(
+            tokens=(fake_token(1), fake_token(2)),
+            owner_id=42,
+            allowed_chat_ids=frozenset({chat_id}),
+            reaction_weights=(),
+        )
+        controller = app.Controller(config)
+        manager_fake = FakeBot(titles={chat_id: "Тестовый канал"})
+        worker_fake = FakeBot(titles={chat_id: "Тестовый канал"})
+        manager_runtime = app.BotRuntime(manager_fake, "manager", config, 1, 2, delays=(0, 0), controller=controller)
+        worker_runtime = app.BotRuntime(worker_fake, "worker", config, 2, 2, delays=(0, 0), controller=controller)
+        controller.register(manager_runtime)
+        controller.register(worker_runtime)
+        info_manager = await manager_runtime.channels.channel_info(manager_fake, chat_id)
+        info_worker = await worker_runtime.channels.channel_info(worker_fake, chat_id)
+        self.assertIsNotNone(info_manager)
+        self.assertIsNotNone(info_worker)
+        with patch.object(app, "MASS_REACTION_DELAY", 0.0):
+            await app.run_mass_reactions(
+                [(manager_runtime, info_manager[0]), (worker_runtime, info_worker[0])],
+                chat_id, 10, 11, "❤", info_manager[1], report_bot=manager_fake,
+            )
+
+        self.assertEqual([call["message_id"] for call in manager_fake.calls], [10, 11])
+        self.assertEqual([call["message_id"] for call in worker_fake.calls], [10, 11])
+        reports = [item["text"] for item in manager_fake.messages]
+        self.assertEqual(len(reports), 5)
+        self.assertTrue(all("✅" in text for text in reports[:4]))
+        self.assertIn("ботов 2, успешно 4, ошибок 0", reports[-1])
+        self.assertTrue(any("Рабочий бот #1" in text for text in reports[:4]))
+        self.assertEqual(manager_runtime.stats.for_chat(chat_id).sent, 2)
+        self.assertEqual(worker_runtime.stats.for_chat(chat_id).sent, 2)
 
     async def test_reactall_falls_back_to_worker_with_channel_access(self):
         class NoChatBot(FakeBot):
@@ -434,7 +469,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(app, "MASS_REACTION_DELAY", 0.0):
                 message = make_message(42, 200, user_id=42, text=f"/reactall {chat_id} 5 5 ❤️")
                 await dp.feed_update(bot, Update(update_id=1, message=message))
-                self.assertIn("исполнитель: Рабочий бот #1", session.methods[-1].text)
+                self.assertIn("ботов: 1 (Рабочий бот #1)", session.methods[-1].text)
                 task = controller.mass_task
                 self.assertIsNotNone(task)
                 await task
@@ -555,6 +590,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(app, "MASS_REACTION_DELAY", 0.0):
                 await send(manager_dp, manager_bot, 15, f"/reactall {chat_id} 50 51 ❤️")
                 self.assertIn("Запускаю массовые реакции", manager_session.methods[-1].text)
+                self.assertIn("ботов: 2", manager_session.methods[-1].text)
                 task = controller.mass_task
                 self.assertIsNotNone(task)
                 await task
@@ -562,12 +598,13 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertIsNone(controller.mass_task)
             self.assertEqual([call["message_id"] for call in manager_bot_fake.calls], [50, 51])
-            self.assertTrue(all(call["reaction"][0].emoji == "❤" for call in manager_bot_fake.calls))
+            self.assertEqual([call["message_id"] for call in worker_bot_fake.calls], [50, 51])
+            self.assertTrue(all(call["reaction"][0].emoji == "❤" for call in manager_bot_fake.calls + worker_bot_fake.calls))
             report_texts = [item["text"] for item in manager_bot_fake.messages]
-            self.assertEqual(len(report_texts), 3)
-            self.assertIn("✅", report_texts[0])
-            self.assertIn("✅", report_texts[1])
-            self.assertIn("Массовая реакция завершена", report_texts[2])
+            self.assertEqual(len(report_texts), 5)
+            self.assertTrue(all("✅" in text for text in report_texts[:4]))
+            self.assertIn("Массовая реакция завершена", report_texts[-1])
+            self.assertIn("ботов 2, успешно 4, ошибок 0", report_texts[-1])
 
             await send(worker_dp, worker_bot, 16, "/start")
             worker_start = worker_session.methods[-1].text
